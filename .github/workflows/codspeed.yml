@@ -21,7 +21,7 @@ jobs:
   benchmarks:
     name: Valkey TCP benchmarks
     runs-on: codspeed-macro-x64-ryzen-9950x-ubuntu-24-04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
@@ -40,11 +40,8 @@ jobs:
       - name: Validate benchmark tooling
         run: python3 scripts/versal-util.py selftest codspeed
 
-      - name: Build release server and upstream valkey-benchmark
+      - name: Build release server, native Valkey and upstream valkey-benchmark
         run: python3 scripts/versal-util.py ci codspeed build
-
-      - name: Start server and prepare bounded datasets
-        run: python3 scripts/versal-util.py ci codspeed start
 
       - name: Run the benchmarks
         id: codspeed
@@ -69,9 +66,9 @@ jobs:
           fi
           printf 'CodSpeed run: %s\n' "$CODSPEED_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Stop benchmark server
+      - name: Stop benchmark servers
         if: always()
-        run: python3 scripts/versal-util.py ci codspeed stop
+        run: python3 scripts/versal-util.py ci codspeed stop --server both
 
       - name: Preserve benchmark statistics and server diagnostics
         if: always()
@@ -80,9 +77,12 @@ jobs:
           name: codspeed-server-diagnostics
           path: |
             target/codspeed/server/server.log
+            target/codspeed/valkey/server.log
             target/codspeed/benchmark-source.txt
             target/codspeed/codspeed-results.json
             target/codspeed/metrics.json
             target/codspeed/metrics.csv
+            target/codspeed/comparison.json
+            target/codspeed/comparison.csv
             target/codspeed/rounds/
           if-no-files-found: ignore
