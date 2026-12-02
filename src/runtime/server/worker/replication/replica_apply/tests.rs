@@ -20,6 +20,153 @@ fn offset(value: i64) -> ReplicationOffset {
 }
 
 #[test]
+fn module_exit_preserves_replication_order_before_new_socket_input() {
+    use crate::foundation::io::compression::{StreamEncoder, StreamKind, REPLICATION_BATCH_BYTES};
+
+    for is_compressed in [false, true] {
+        let mut backend = ServerWorkerState::new(2).unwrap();
+        crate::framework::commands::register_all(&mut backend.registry);
+        backend.ctx.replication_mut().switch_to_replica();
+        let (connection_token, main, mut peer) = add_live_replay_connection(&mut backend);
+        let mut link = ReplicaLink::streaming(
+            main,
+            MasterInfo {
+                host: "127.0.0.1".to_string(),
+                port: 6379,
+            },
+            "0123456789abcdef0123456789abcdef01234567".to_string(),
+            offset(100),
+        );
+        let mut encoder =
+            is_compressed.then(|| StreamEncoder::new(StreamKind::Replication, true, false));
+        if is_compressed {
+            link.set_compression_mode("lz4");
+        }
+        backend.replication_runtime.set_replica_link(link);
+        backend.ctx.module_registry_mut().busy_reply = Some("Running a module command".to_string());
+        let payload = vec![
+            b'x';
+            if is_compressed {
+                2 * REPLICATION_BATCH_BYTES
+            } else {
+                128
+            }
+        ];
+        let older = [
+            crate::engine::distributed::replication::protocol::encode_command(&[b"SELECT", b"1"]),
+            crate::engine::distributed::replication::protocol::encode_command(&[
+                b"SET",
+                b"module:shared",
+                &payload,
+            ]),
+            crate::engine::distributed::replication::protocol::encode_command(&[
+                b"SET",
+                b"module:counter",
+                b"0",
+            ]),
+            crate::engine::distributed::replication::protocol::encode_command(&[b"MULTI"]),
+            crate::engine::distributed::replication::protocol::encode_command(&[
+                b"INCR",
+                b"module:counter",
+            ]),
+        ]
+        .concat();
+        let wire = encoder.as_mut().map_or_else(
+            || older.clone(),
+            |encoder| encoder.flush_batch(&older).unwrap(),
+        );
+        peer.write_all(&wire).unwrap();
+        backend
+            .transport
+            .wait_pending_bytes_for_test(Token(main.0), wire.len());
+        backend.recv_replication_stream(main.0, connection_token);
+        while backend
+            .replication_runtime
+            .replica_link()
+            .unwrap()
+            .has_pending_decompression()
+        {
+            backend.recv_replication_stream(main.0, connection_token);
+        }
+        let link = backend.replication_runtime.replica_link().unwrap();
+        assert_eq!(link.received_position(), offset(100 + older.len() as i64));
+        assert_eq!(link.applied_position(), offset(100));
+        assert!(backend
+            .ctx
+            .db(1)
+            .unwrap()
+            .get_no_expire(b"module:shared")
+            .is_none());
+
+        backend.ctx.module_registry_mut().busy_reply = None;
+        let newer = [
+            crate::engine::distributed::replication::protocol::encode_command(&[b"EXEC"]),
+            crate::engine::distributed::replication::protocol::encode_command(&[
+                b"INCR",
+                b"module:counter",
+            ]),
+            crate::engine::distributed::replication::protocol::encode_command(&[
+                b"SET",
+                b"module:shared",
+                b"newer",
+            ]),
+            crate::engine::distributed::replication::protocol::encode_command(&[
+                b"REPLCONF",
+                b"GETACK",
+                b"*",
+            ]),
+        ]
+        .concat();
+        let wire = encoder.as_mut().map_or_else(
+            || newer.clone(),
+            |encoder| encoder.flush_batch(&newer).unwrap(),
+        );
+        peer.write_all(&wire).unwrap();
+        backend
+            .transport
+            .wait_pending_bytes_for_test(Token(main.0), wire.len());
+        backend.recv_replication_stream(main.0, connection_token);
+        let expected = offset(100 + older.len() as i64 + newer.len() as i64);
+        let link = backend
+            .replication_runtime
+            .replica_link()
+            .expect("retain the upstream session");
+        assert_eq!(link.applied_position(), expected);
+        assert_eq!(link.acknowledged_position(), expected);
+        assert!(backend
+            .ctx
+            .db(0)
+            .unwrap()
+            .get_no_expire(b"module:shared")
+            .is_none());
+        assert_eq!(
+            backend
+                .ctx
+                .db(1)
+                .unwrap()
+                .get_no_expire(b"module:shared")
+                .unwrap()
+                .as_bytes(),
+            b"newer",
+        );
+        assert_eq!(
+            backend
+                .ctx
+                .db(1)
+                .unwrap()
+                .get_no_expire(b"module:counter")
+                .unwrap()
+                .as_bytes(),
+            b"2",
+        );
+        backend.apply_deferred_replica_events();
+        assert!(backend.replication_runtime.replica_link().is_some());
+        assert_eq!(backend.ctx.stats().cmd_stats["set"].calls, 3);
+        assert_eq!(backend.ctx.stats().cmd_stats["incr"].calls, 2);
+    }
+}
+
+#[test]
 fn forkless_direct_commit_adopts_the_validated_backlog_boundary() {
     let mut backend = ServerWorkerState::new(1).unwrap();
     let replid = "0123456789abcdef0123456789abcdef01234567";
@@ -1524,6 +1671,9 @@ fn forkless_capture_defers_replica_writes_without_reordering_the_stream() {
 
     backend
         .apply_replica_events(connection_token, &mut link, events)
+        .unwrap();
+    backend
+        .apply_replica_events(connection_token, &mut link, Vec::new())
         .unwrap();
     let value_during_capture = backend
         .ctx

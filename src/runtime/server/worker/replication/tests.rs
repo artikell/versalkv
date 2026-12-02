@@ -1736,6 +1736,7 @@ fn dual_channel_psync_returns_dualchannelsync_and_transitions_state() {
 
 #[test]
 fn dual_channel_falls_back_when_local_config_disabled() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let token_value = 41usize;
     let (connection_token, _id) =
@@ -1762,6 +1763,7 @@ fn dual_channel_falls_back_when_local_config_disabled() {
 
 #[test]
 fn dual_channel_falls_back_when_peer_missing_eof() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let token_value = 41usize;
     let caps = vec!["psync2".to_string(), "dual-channel".to_string()];
@@ -1791,6 +1793,7 @@ fn dual_channel_falls_back_when_peer_missing_eof() {
 
 #[test]
 fn dual_channel_falls_back_when_peer_missing_psync2() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let token_value = 41usize;
     let caps = vec!["eof".to_string(), "dual-channel".to_string()];
@@ -1809,6 +1812,7 @@ fn dual_channel_falls_back_when_peer_missing_psync2() {
 
 #[test]
 fn dual_channel_falls_back_when_peer_missing_dual_channel_cap() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let token_value = 41usize;
     let caps = vec!["eof".to_string(), "psync2".to_string()];
@@ -1827,6 +1831,7 @@ fn dual_channel_falls_back_when_peer_missing_dual_channel_cap() {
 
 #[test]
 fn legacy_sync_command_uses_classic_bytes() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let token_value = 41usize;
     let (connection_token, _id) =
@@ -2047,6 +2052,7 @@ fn backlog_pin_resists_eviction_under_churn() {
 
 #[test]
 fn classic_non_dual_main_link_association_is_noop() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     // Test 2: classic link with dual_state=Disabled, associating an RDB candidate
     // must NOT queue $ENDOFF, NOT change backlog floor, NOT change dual_state.
     let mut backend = ServerWorkerState::new(1).unwrap();
@@ -2434,6 +2440,7 @@ fn dual_happy_path_rdb_over_rdb_channel() {
 
 #[test]
 fn classic_fallback_still_to_main() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let main_token = 81usize;
     let caps = vec!["eof".to_string(), "psync2".to_string()];

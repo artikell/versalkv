@@ -3,6 +3,7 @@ use std::fs::File;
 
 #[test]
 fn classic_rdb_only_marker_waits_for_producer_success_before_close() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::event_loop::sources::{ChildExitOutcome, ChildOwner};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -201,6 +202,7 @@ fn classic_rdb_only_reaped_producer_waits_for_marker_flush() {
 
 #[test]
 fn classic_rdb_only_settles_while_ordinary_replica_keeps_ack_and_backlog_gate() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::event_loop::sources::{ChildExitOutcome, ChildOwner};
     use std::os::fd::OwnedFd;
     use std::time::Duration;
@@ -330,6 +332,7 @@ fn classic_rdb_only_settles_while_ordinary_replica_keeps_ack_and_backlog_gate() 
 
 #[test]
 fn revoking_rdb_only_after_marker_flush_restores_terminal_ack_gate() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::event_loop::sources::{ChildExitOutcome, ChildOwner};
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
@@ -576,6 +579,7 @@ fn classic_rdb_only_filtered_batches_release_before_any_client_reads() {
 
 #[test]
 fn pipe_eof_keeps_a_reaped_classic_relay_until_terminal_ack() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::event_loop::sources::{ChildExitOutcome, ChildOwner};
     use std::os::fd::OwnedFd;
     let mut backend = ServerWorkerState::new(1).unwrap();

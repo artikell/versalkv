@@ -719,6 +719,7 @@ mod tests {
 
     #[test]
     fn partial_psync_fallback_increments_sync_partial_err() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let listener = backend.transport.bind_tcp(peer_addr).unwrap();
@@ -1133,6 +1134,7 @@ mod tests {
 
     #[test]
     fn active_child_delays_zero_delay_endoff_and_snapshot_boundary() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend
             .ctx
@@ -1365,6 +1367,7 @@ mod tests {
 
     #[test]
     fn dual_endoff_empty_backlog_resumes_psync_at_one() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend
             .ctx
@@ -1572,6 +1575,7 @@ mod tests {
 
     #[test]
     fn dual_endoff_resume_uses_snapshot_cursor_after_backlog_advances() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend
             .ctx
@@ -1705,6 +1709,7 @@ mod tests {
 
     #[test]
     fn dual_terminal_ack_delayed_drain_keeps_main_registered_across_backlog_trims() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend
             .ctx
@@ -1846,6 +1851,7 @@ mod tests {
 
     #[test]
     fn paired_endoff_rejects_wrong_psync_before_generic_backlog_continue() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend
             .ctx

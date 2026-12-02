@@ -7,6 +7,13 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::OnceLock;
 
+#[cfg(test)]
+mod test_guard;
+#[cfg(test)]
+pub(crate) use test_guard::{
+    assert_fork_test_guard, fork_test_guard, register_test_child, ForkTestGuard,
+};
+
 static PERSISTENCE_CHILD_PARENT: AtomicI32 = AtomicI32::new(0);
 
 pub fn parent_process_id() -> i32 {
@@ -413,6 +420,8 @@ fn wait_pid(pid: i32, options: libc::c_int) -> io::Result<WaitOutcome> {
         // SAFETY: status is writable storage and pid names one owned child.
         let result = unsafe { libc::waitpid(pid, &mut status, options) };
         if result == pid {
+            #[cfg(test)]
+            test_guard::unregister_test_child(pid);
             return Ok(decode_wait_status(status));
         }
         if result == 0 {

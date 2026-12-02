@@ -1780,6 +1780,7 @@ fn aof_open_failure_disables_aof_and_resets_only_aof_cursor() {
 
 #[test]
 fn rewrite_completion_preserves_cursor_for_collected_increment() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let dir = _temp_dir("aof-rewrite-completion-cursor");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

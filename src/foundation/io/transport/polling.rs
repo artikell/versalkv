@@ -1879,6 +1879,7 @@ mod tests {
 
     #[test]
     fn readable_source_reports_eof_as_read_closed() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut runtime = PollingTransportRuntime::with_mode(TransportPollMode::Level)
             .expect("create polling runtime");
         let (reader, writer) = pipe_file_pair();
@@ -1899,6 +1900,7 @@ mod tests {
 
     #[test]
     fn removing_owned_source_discards_stale_events_and_closes_owner() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut runtime = PollingTransportRuntime::with_mode(TransportPollMode::Level)
             .expect("create polling runtime");
         let (reader, mut writer) = pipe_file_pair();

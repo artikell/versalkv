@@ -165,10 +165,11 @@ impl ServerWorkerState {
         link: &mut ReplicaLink,
         events: Vec<ReplicaEvent>,
     ) -> Result<(), ()> {
-        if !events.is_empty() && self.ctx.persistence().forkless_capture_in_progress() {
+        if self.ctx.persistence().forkless_capture_in_progress() {
             return self.defer_replica_events(connection_token, link, events);
         }
-        for event in events {
+        // A deferred prefix must finish before newly decoded commands can advance the stream.
+        for event in link.take_deferred_events().into_iter().chain(events) {
             self.apply_replica_event(connection_token, link, event, true)?;
         }
         Ok(())

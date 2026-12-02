@@ -170,6 +170,7 @@ fn replicated_commands_are_visible_to_monitor_clients() {
 
 #[test]
 fn diskless_relay_yields_before_draining_a_large_ready_source() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::replication::diskless_child::DisklessRelay;
 
     let mut backend = ServerWorkerState::new(1).unwrap();
@@ -241,6 +242,7 @@ fn diskless_relay_yields_before_draining_a_large_ready_source() {
 
 #[test]
 fn diskless_relay_consumes_only_one_producer_chunk_per_turn() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::replication::diskless_child::DisklessRelay;
 
     let mut backend = ServerWorkerState::new(1).unwrap();
@@ -579,6 +581,7 @@ fn diskless_pipe_error_readiness_clears_relay_and_closes_targets() {
 
 #[test]
 fn classic_diskless_marker_publishes_online_before_terminal_ack() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::event_loop::transport::RuntimeConnectedPeer;
     use crate::runtime::server::worker::replication::diskless_child::DisklessRelay;
 

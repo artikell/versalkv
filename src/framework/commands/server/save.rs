@@ -22,17 +22,10 @@ pub use fullsync_fork::{
     pause_parent_after_replication_fork, DiskSyncChildExit,
 };
 
+/// Share isolation with every unit-test fork and reap children before unlocking.
 #[cfg(test)]
-static DISKLESS_FORK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Unit tests share one process and may otherwise fork overlapping diskless
-/// children that inherit each other's safe-to-exit pipe descriptors. Production
-/// enforces a single persistence child, so serialize those test lifetimes too.
-#[cfg(test)]
-pub(crate) fn diskless_fork_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    DISKLESS_FORK_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn diskless_fork_test_guard() -> crate::foundation::io::sys::process::ForkTestGuard {
+    crate::foundation::io::sys::process::fork_test_guard()
 }
 
 pub(crate) fn install_child_signal_handlers() {

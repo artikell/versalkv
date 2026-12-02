@@ -673,6 +673,7 @@ fn postloop_preserves_blocked_command_input_until_unblock() {
 
 #[test]
 fn replica_link_reply_is_dropped_and_marks_the_connection_closing() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut backend = ServerWorkerState::new(1).unwrap();
     let connection_token = add_fake_connection(&mut backend);
     backend.replication_runtime.register_primary(

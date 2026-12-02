@@ -166,6 +166,7 @@ fn pidfd_open_failure_keeps_sigchld_fallback_registration() {
 
 #[test]
 fn repeated_child_registration_does_not_install_duplicate_pidfd_sources() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut runtime = ServerWorkerState::new(1).expect("runtime");
     let mut child = crate::framework::capabilities::process::fork_owned_child(|| {
         std::thread::sleep(Duration::from_millis(50));

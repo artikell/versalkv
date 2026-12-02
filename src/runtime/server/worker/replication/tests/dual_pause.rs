@@ -73,6 +73,7 @@ fn dual_pause_fork_reclaims_writes_submitted_before_replica_role_conversion() {
 }
 
 fn assert_pause_fork_reclaims_threaded_writes(has_replica_role: bool) {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::runtime::server::worker::event_loop::io_workers::{
         IoCompletion, IoJob, WorkerCompletionEvent,
     };
