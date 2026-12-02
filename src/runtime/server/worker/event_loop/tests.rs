@@ -920,6 +920,7 @@ fn repeated_blocked_pending_drains_share_one_export_budget() {
 
 #[test]
 fn slot_snapshot_source_runs_before_later_shutdown_readiness() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::engine::distributed::cluster::migration::{
         ExportPhase, MigrationJob, MigrationJobId, MigrationOperation, MigrationPhase,
         SlotMigrationConnectionRole, SlotRanges,

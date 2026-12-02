@@ -38,6 +38,7 @@ fn active_slot_import_selects_real_fork_without_starting_incremental_capture() {
 
 #[test]
 fn close_listener_fds_closes_all_and_ignores_invalid() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use std::io::Read;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
@@ -59,6 +60,7 @@ fn close_listener_fds_closes_all_and_ignores_invalid() {
 #[cfg(unix)]
 #[test]
 fn fork_child_cleanup_closes_registered_cluster_config_lock() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::foundation::io::sys::process::WaitOutcome;
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -514,6 +516,7 @@ fn diskless_rdb_child_applies_bgsave_cpulist() {
 #[test]
 #[ignore = "requires stable process reparenting timing on the host"]
 fn disk_sync_child_exits_promptly_when_its_parent_dies() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::foundation::io::sys::fd::{pipe, PipeFlags};
     use crate::foundation::io::sys::process::{
         exit_immediately, process_exists, send_signal, wait_blocking, ProcessSignal, WaitOutcome,

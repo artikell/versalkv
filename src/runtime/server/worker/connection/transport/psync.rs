@@ -1150,6 +1150,7 @@ mod tests {
 
     #[test]
     fn accepted_full_resync_activates_backlog_for_the_next_disconnected_write() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let listener = backend.transport.bind_tcp(peer_addr).unwrap();
@@ -1171,6 +1172,7 @@ mod tests {
 
     #[test]
     fn sync_full_resync_uses_disk_sync_batch_for_single_target() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend.ctx.config_mut().replication.repl_diskless_sync = false;
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1235,6 +1237,7 @@ mod tests {
 
     #[test]
     fn negative_psync_offset_falls_back_to_full_resync() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let listener = backend.transport.bind_tcp(peer_addr).unwrap();
@@ -1264,6 +1267,7 @@ mod tests {
 
     #[test]
     fn negative_failover_psync_promotes_before_full_resync() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         let replid = backend.ctx.replication().backlog.replid().to_string();
         backend.ctx.replication_mut().switch_to_replica();
@@ -1361,6 +1365,7 @@ mod tests {
 
     #[test]
     fn restored_full_resync_projects_reported_offset_and_installs_stream_cursor() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).unwrap();
         backend
             .ctx
@@ -1687,6 +1692,7 @@ mod tests {
 
     #[test]
     fn boundary_dual_sync_counters_follow_candidate_and_main_phases() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut phases = Vec::new();
         for requested_replid in ["?", "missing"] {
             let mut backend = ServerWorkerState::new(1).unwrap();

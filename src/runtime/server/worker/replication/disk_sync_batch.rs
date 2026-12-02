@@ -1774,6 +1774,7 @@ mod tests {
 
     #[test]
     fn dropping_producing_batch_reaps_child_and_removes_snapshot() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let snapshot_path = std::env::temp_dir().join(format!(
             "valkey-disk-sync-drop-{}-{:?}.rdb",
             std::process::id(),
@@ -1819,6 +1820,7 @@ mod tests {
 
     #[test]
     fn shutdown_exit_cancels_batch_and_clears_persistence_child() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let snapshot_path = std::env::temp_dir().join(format!(
             "valkey-disk-sync-cancel-{}-{:?}.rdb",
             std::process::id(),
@@ -1851,6 +1853,7 @@ mod tests {
 
     #[test]
     fn dropping_last_producing_batch_target_clears_persistence_child() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::framework::capabilities::connection::Connection;
         use crate::framework::distributed::replication::{ConnectionId, ReplicaConnectionInfo};
         use std::net::SocketAddr;
@@ -1902,6 +1905,7 @@ mod tests {
 
     #[test]
     fn dropping_last_producing_batch_target_preserves_child_when_saveparams_exist() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::engine::extension::config::persistence::SaveParam;
         use crate::framework::capabilities::connection::Connection;
         use crate::framework::distributed::replication::{ConnectionId, ReplicaConnectionInfo};
@@ -1967,6 +1971,7 @@ mod tests {
 
     #[test]
     fn targetless_saveparams_batch_promotes_snapshot_and_accounts_bgsave() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::engine::extension::config::persistence::SaveParam;
         use crate::engine::persistence::OperationStatus;
         use crate::framework::capabilities::connection::Connection;
@@ -2033,6 +2038,7 @@ mod tests {
 
     #[test]
     fn targetless_saveparams_promotion_failure_preserves_dirty_and_records_error() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::engine::extension::config::persistence::SaveParam;
         use crate::engine::persistence::OperationStatus;
         use crate::framework::capabilities::connection::Connection;
@@ -2100,6 +2106,7 @@ mod tests {
 
     #[test]
     fn saveparams_intent_survives_late_join_until_serving_finishes() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::engine::extension::config::persistence::SaveParam;
         use crate::engine::persistence::OperationStatus;
 
@@ -2158,6 +2165,7 @@ mod tests {
 
     #[test]
     fn saveparams_failure_is_recorded_even_with_a_late_target() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::engine::extension::config::persistence::SaveParam;
         use crate::engine::persistence::OperationStatus;
 
@@ -2210,6 +2218,7 @@ mod tests {
 
     #[test]
     fn late_join_disconnect_promotes_preserved_saveparams_snapshot() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         use crate::engine::extension::config::persistence::SaveParam;
         use crate::engine::persistence::OperationStatus;
 

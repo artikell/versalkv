@@ -9,6 +9,7 @@ use crate::engine::distributed::sentinel::{
     split_sentinel_endpoint, DownState, FailoverState, SentinelInstance, SentinelInstanceId,
     SentinelRegistry,
 };
+use crate::foundation::io::sys::os::retry_on_interrupt;
 use crate::framework::commands::sentinel::admin_cmds::flushconfig_internal;
 use crate::framework::context::ServerContext;
 use crate::framework::distributed::sentinel::link::RespFrame;
@@ -409,7 +410,7 @@ fn send_failover_to(
     Ok(())
 }
 
-fn drain_failover_transaction_replies(stream: &mut std::net::TcpStream) -> Result<(), String> {
+fn drain_failover_transaction_replies(stream: &mut impl Read) -> Result<(), String> {
     let mut input = Vec::new();
     for _ in 0..4 {
         let _ = read_resp_frame(stream, &mut input)?;
@@ -417,10 +418,7 @@ fn drain_failover_transaction_replies(stream: &mut std::net::TcpStream) -> Resul
     Ok(())
 }
 
-fn read_resp_frame(
-    stream: &mut std::net::TcpStream,
-    input: &mut Vec<u8>,
-) -> Result<RespFrame, String> {
+fn read_resp_frame(stream: &mut impl Read, input: &mut Vec<u8>) -> Result<RespFrame, String> {
     const MAX_TRANSACTION_REPLY_BYTES: usize = 64 * 1024;
     loop {
         if let Some(frame) = RespFrame::take(input) {
@@ -430,8 +428,7 @@ fn read_resp_frame(
             return Err("transaction response exceeds maximum length".to_string());
         }
         let mut bytes = [0_u8; 1024];
-        let received = stream
-            .read(&mut bytes)
+        let received = retry_on_interrupt(|| stream.read(&mut bytes))
             .map_err(|error| format!("transaction read failed: {error}"))?;
         if received == 0 {
             return Err("transaction response closed before completion".to_string());
@@ -580,7 +577,41 @@ mod tests {
     }
 
     #[test]
+    fn failover_transaction_drain_retries_interrupted_reads() {
+        struct InterruptedReplies {
+            data: std::io::Cursor<&'static [u8]>,
+            calls: usize,
+        }
+
+        impl Read for InterruptedReplies {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls.is_multiple_of(2) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let length = buffer.len().min(1);
+                self.data.read(&mut buffer[..length])
+            }
+        }
+
+        let response =
+            b"+OK\r\n-ERR CLIENT PAUSE rejected\r\n+QUEUED\r\n*1\r\n-ERR FAILOVER rejected\r\n";
+        for calls in [0, 1] {
+            let mut reader = InterruptedReplies {
+                data: std::io::Cursor::new(response.as_slice()),
+                calls,
+            };
+            super::drain_failover_transaction_replies(&mut reader)
+                .expect("interrupted reads must retain all four transaction replies");
+            assert_eq!(reader.data.position(), response.len() as u64);
+        }
+    }
+
+    #[test]
     fn coordinated_failover_keeps_connection_until_exec_reply() {
+        use crate::foundation::io::sys::os::retry_on_interrupt;
+
+        let _fork_guard = crate::framework::commands::server::save::diskless_fork_test_guard();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind transaction listener");
         let addr = listener.local_addr().expect("transaction listener address");
         let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -603,7 +634,8 @@ mod tests {
         let mut parser = crate::foundation::io::protocol::parser::Parser::new();
         let mut bytes = [0_u8; 4096];
         loop {
-            let read = stream.read(&mut bytes).expect("read transaction pipeline");
+            let read =
+                retry_on_interrupt(|| stream.read(&mut bytes)).expect("read transaction pipeline");
             assert!(read > 0, "transaction pipeline closed before EXEC");
             parser.feed(&bytes[..read]);
             let mut saw_exec = false;
@@ -630,8 +662,7 @@ mod tests {
             .expect("bound connection lifetime probe");
         let mut probe = [0_u8; 1];
         assert_eq!(
-            stream
-                .read(&mut probe)
+            retry_on_interrupt(|| stream.read(&mut probe))
                 .expect_err("connection remains open before EXEC reply")
                 .kind(),
             std::io::ErrorKind::WouldBlock
@@ -641,8 +672,7 @@ mod tests {
             .write_all(b"-ERR CLIENT PAUSE rejected\r\n")
             .expect("reply with queued command error");
         assert_eq!(
-            stream
-                .read(&mut probe)
+            retry_on_interrupt(|| stream.read(&mut probe))
                 .expect_err("connection remains open after an intermediate error")
                 .kind(),
             std::io::ErrorKind::WouldBlock
@@ -654,7 +684,7 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(1)))
             .expect("bound connection close probe");
         assert_eq!(
-            stream.read(&mut probe).expect("read transaction EOF"),
+            retry_on_interrupt(|| stream.read(&mut probe)).expect("read transaction EOF"),
             0,
             "connection closes after EXEC reply"
         );

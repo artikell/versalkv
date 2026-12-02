@@ -65,13 +65,19 @@ pub(crate) enum ForkBranch {
 }
 
 pub(crate) fn fork_process() -> io::Result<ForkBranch> {
+    #[cfg(test)]
+    crate::foundation::io::sys::process::assert_fork_test_guard();
     // SAFETY: callers invoke this capability from the single owner thread and
     // child branches terminate through exit_immediately without unwinding.
     let pid = unsafe { libc::fork() };
     match pid {
         value if value < 0 => Err(io::Error::last_os_error()),
         0 => Ok(ForkBranch::Child),
-        value => Ok(ForkBranch::Parent(ForkChild { pid: value })),
+        value => {
+            #[cfg(test)]
+            crate::foundation::io::sys::process::register_test_child(value);
+            Ok(ForkBranch::Parent(ForkChild { pid: value }))
+        }
     }
 }
 

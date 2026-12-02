@@ -117,6 +117,7 @@ fn first_allowed_cpu() -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn aof_rewrite_child_applies_configured_cpu_affinity() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::foundation::io::sys::process::{send_signal, wait_blocking, ProcessSignal, WaitOutcome};
 
     let dir = _temp_dir().join("affinity");
@@ -346,6 +347,7 @@ fn rewrite_journal_open_failure_resets_only_aof_cursor_before_replacement() {
 
 #[test]
 fn failed_finalize_and_old_aof_reopen_disable_aof_and_reset_only_aof_cursor() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let dir = _temp_dir().join("old-aof-reopen-failure");
     let _ = std::fs::remove_dir_all(&dir);
     let mut ctx = ServerContext::new(1);
@@ -370,6 +372,7 @@ fn failed_finalize_and_old_aof_reopen_disable_aof_and_reset_only_aof_cursor() {
 
 #[test]
 fn replacement_aof_open_failure_disables_aof_and_resets_only_aof_cursor() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let dir = _temp_dir().join("replacement-aof-open-failure");
     let _ = std::fs::remove_dir_all(&dir);
     let mut ctx = ServerContext::new(1);

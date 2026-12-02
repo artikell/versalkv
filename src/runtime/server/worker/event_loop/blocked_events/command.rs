@@ -849,6 +849,7 @@ mod tests {
 
     #[test]
     fn blocked_event_loop_services_diskless_relay_without_socket_readiness() {
+        let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
         let mut backend = ServerWorkerState::new(1).expect("create runtime");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind replica peer");
         let peer_addr = listener.local_addr().expect("replica peer address");

@@ -233,6 +233,7 @@ fn stop_forkless_import_capture(runtime: &mut ServerWorkerState, dir: std::path:
 
 #[test]
 fn cancelled_forkless_sync_resumes_import_snapshot_and_peer_close() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::engine::distributed::cluster::migration::ImportPhase;
     use crate::engine::extension::config::persistence::BgsaveMethod;
     use crate::foundation::io::persistence::rdb::compression::RdbSnapshotOptions;
@@ -276,14 +277,15 @@ fn cancelled_forkless_sync_resumes_import_snapshot_and_peer_close() {
         .migrations
         .record_ack(&id, 1)
         .unwrap();
-    peer.write_all(
-        &crate::engine::distributed::replication::protocol::encode_command(&[
-            b"CLUSTER",
-            b"SYNCSLOTS",
-            b"SNAPSHOT-EOF",
-        ]),
-    )
-    .unwrap();
+    let snapshot_eof = crate::engine::distributed::replication::protocol::encode_command(&[
+        b"CLUSTER",
+        b"SYNCSLOTS",
+        b"SNAPSHOT-EOF",
+    ]);
+    peer.write_all(&snapshot_eof).unwrap();
+    runtime
+        .transport
+        .wait_pending_bytes_for_test(token, snapshot_eof.len());
     runtime.dispatch_client_read(token.0, ClientReadMode::Fair);
     assert!(matches!(
         runtime.connection_registry[token]
@@ -316,6 +318,7 @@ fn cancelled_forkless_sync_resumes_import_snapshot_and_peer_close() {
         MigrationPhase::Import(ImportPhase::WaitingForPaused)
     );
     peer.shutdown(Shutdown::Both).unwrap();
+    runtime.transport.wait_readable_for_test(token);
     runtime.dispatch_client_read(token.0, ClientReadMode::Fair);
     assert!(!runtime.connection_registry.contains(token));
     assert!(matches!(
@@ -819,6 +822,7 @@ fn failover_granted_export_does_not_queue_periodic_ack() {
 
 #[test]
 fn slot_snapshot_relay_stops_after_one_pending_chunk() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let (source, writer) =
         crate::foundation::io::sys::fd::pipe_with_background_payload(vec![b'x'; 32 * 1024])
             .expect("create background slot snapshot source");
@@ -884,6 +888,7 @@ fn slot_snapshot_relay_stops_after_one_pending_chunk() {
 
 #[test]
 fn waiting_slot_snapshot_retries_after_active_child_finishes() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut runtime = ServerWorkerState::new(1).unwrap();
     let mut state = ClusterState::new("127.0.0.1", 6379, 16_379);
     let id = MigrationJobId::parse(b"dddddddddddddddddddddddddddddddddddddddd").unwrap();
@@ -922,6 +927,7 @@ fn waiting_slot_snapshot_retries_after_active_child_finishes() {
 
 #[test]
 fn delayed_slot_snapshot_preserves_later_migration_actions() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut runtime = ServerWorkerState::new(1).unwrap();
     let mut state = ClusterState::new("127.0.0.1", 6379, 16_379);
     let id = MigrationJobId::parse(b"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
@@ -1006,6 +1012,7 @@ fn active_slot_snapshot_delays_later_snapshot_actions_without_dropping_suffix() 
 
 #[test]
 fn slot_snapshot_source_registration_failure_clears_child_state() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut runtime = ServerWorkerState::new(1).unwrap();
     let mut state = ClusterState::new("127.0.0.1", 6379, 16_379);
     let id = MigrationJobId::parse(b"ffffffffffffffffffffffffffffffffffffffff").unwrap();
@@ -1031,6 +1038,7 @@ fn slot_snapshot_source_registration_failure_clears_child_state() {
 
 #[test]
 fn forkless_bgsave_fails_slot_snapshot_and_allows_a_later_retry() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::engine::distributed::cluster::migration::TerminalPhase;
 
     let build_export_job =
@@ -1387,6 +1395,7 @@ fn successful_connect_queues_establish_and_enters_reply_phase() {
 
 #[test]
 fn fragmented_establish_reply_starts_snapshot() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let (mut runtime, mut peer, id) = setup_export_runtime();
     let connection_id = runtime
         .slot_migration_runtime
@@ -1417,6 +1426,7 @@ fn fragmented_establish_reply_starts_snapshot() {
         phase,
         MigrationPhase::Export(ExportPhase::WaitingToSnapshot | ExportPhase::Snapshotting)
     ));
+    runtime.abort_slot_snapshot(&id);
 }
 
 #[test]

@@ -176,6 +176,7 @@ fn item_delay_flush_can_be_cancelled_before_progress_is_published() {
 
 #[test]
 fn pipe_serializer_preserves_frozen_values_and_reports_actual_progress() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::foundation::io::store::{kv_engine::DbSet, Robj};
     use std::io::Read;
     use std::os::fd::AsFd;
@@ -221,6 +222,7 @@ fn pipe_serializer_preserves_frozen_values_and_reports_actual_progress() {
 
 #[test]
 fn buffered_pipe_serializer_publishes_an_entry_before_its_delay() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     use crate::foundation::io::store::{kv_engine::DbSet, Robj};
     use std::io::Read;
     use std::os::fd::AsFd;

@@ -315,9 +315,10 @@ def command_check_directory_layout(_args: argparse.Namespace, ctx: RepoContext) 
 
 
 def _compiled_rust_sources(root: Path) -> Tuple[set, bool]:
-    dep_dir = root / "target" / "debug" / "deps"
+    target = root / "target"
     compiled = set()
-    dep_files = list(dep_dir.glob("*.d")) if dep_dir.is_dir() else []
+    # Feature-gated modules may only appear in a cross-compiled target's dep-info.
+    dep_files = sorted(target.glob("debug/deps/*.d")) + sorted(target.glob("*/debug/deps/*.d"))
     for dep_file in dep_files:
         for token in dep_file.read_text(encoding="utf-8", errors="ignore").replace("\\\n", " ").split():
             token = token.replace("\\ ", " ")
@@ -1032,23 +1033,32 @@ def command_codspeed_build(args: argparse.Namespace, ctx: RepoContext) -> int:
     output = ctx.root / "target/codspeed"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="versal-codspeed-build-") as directory:
-        source = Path(directory)
-        archive = source / "valkey.tar"
-        commands = (
-            ["git", "archive", "--format=tar", "--output", str(archive), revision.stdout.strip()],
-            ["tar", "-xf", str(archive), "-C", str(source)],
-            ["make", "-C", str(source / "src"), "-j", str(args.jobs),
-             "valkey-benchmark", "MALLOC=libc", "BUILD_TLS=no", "USE_SYSTEMD=no"],
+        archive = Path(directory) / "valkey.tar"
+        result = run_command(
+            ["git", "archive", "--format=tar", "--output", str(archive), revision.stdout.strip()], cwd=upstream,
         )
-        for command in commands:
+        if result.returncode != EXIT_OK:
+            return result.returncode
+        # Independent trees retain the existing libc client and the native server's default allocator.
+        for binary in ("valkey-benchmark", "valkey-server"):
+            source = Path(directory) / binary
+            source.mkdir()
+            result = run_command(["tar", "-xf", str(archive), "-C", str(source)], cwd=upstream)
+            if result.returncode != EXIT_OK:
+                return result.returncode
+            command = ["make", "-C", str(source / "src"), "-j", str(args.jobs),
+                       binary, "BUILD_TLS=no", "USE_SYSTEMD=no"]
+            if binary == "valkey-benchmark":
+                command.append("MALLOC=libc")
             result = run_command(command, cwd=upstream)
             if result.returncode != EXIT_OK:
                 return result.returncode
-        shutil.copy2(str(source / "src/valkey-benchmark"), str(output / "valkey-benchmark"))
+            shutil.copy2(str(source / "src" / binary), str(output / binary))
     (output / "benchmark-source.txt").write_text(
-        "upstream_commit={}\n".format(revision.stdout.strip()), encoding="utf-8",
+        "upstream_commit={}\nclient_allocator=libc\nserver_allocator=native-default\n".format(revision.stdout.strip()),
+        encoding="utf-8",
     )
-    print("Built the pinned upstream C valkey-benchmark in {}".format(output))
+    print("Built the pinned upstream C valkey-benchmark and valkey-server in {}".format(output))
     return EXIT_OK
 
 
@@ -1116,27 +1126,17 @@ def codspeed_request_stats(rounds: Sequence[dict], warmup_iters: int) -> dict:
     }
 
 
-def command_codspeed_measure(args: argparse.Namespace, ctx: RepoContext) -> int:
-    if (not 1 <= args.port <= 65535 or args.keys < 1 or args.requests < 16
-            or args.requests % 16 != 0 or args.rounds < 1
-            or not math.isfinite(args.warmup_sec) or args.warmup_sec < 0
-            or not math.isfinite(args.round_timeout_sec) or args.round_timeout_sec <= 0):
-        raise ToolError("Invalid benchmark options: requests must be a positive multiple of 16; "
-                        "rounds/keys/timeout must be positive and warmup must be finite and nonnegative", EXIT_USAGE)
+def measure_codspeed_target(args: argparse.Namespace, ctx: RepoContext, server: str) -> Tuple[List[dict], List[dict]]:
     output = ctx.root / "target/codspeed"
     executable = output / "valkey-benchmark"
-    if not executable.is_file():
-        raise ToolError("Native benchmark missing; run ci codspeed build first")
-    profile = Path(os.environ.get("CODSPEED_PROFILE_FOLDER", str(output / "profile")))
-    results = profile / "results"
-    results.mkdir(parents=True, exist_ok=True)
-    raw = output / "rounds"
+    raw = output / "rounds" / server
     raw.mkdir(parents=True, exist_ok=True)
     benchmarks, diagnostics = [], []
     environment = dict(os.environ, LC_ALL="C")
     for database, command in enumerate(("PING_MBULK", "SET", "GET", "INCR", "HSET", "SADD", "ZADD")):
         for pipeline in (1, 16):
-            name = "valkey-benchmark/{}/P{}/per-request".format(command, pipeline)
+            prefix = "valkey-benchmark" if server == "versal" else "valkey-native"
+            name = "{}/{}/P{}/per-request".format(prefix, command, pipeline)
             argv = [str(executable), "-h", "127.0.0.1", "-p", str(args.port),
                     "--dbnum", str(database), "--threads", "2", "--seed", "42", "-c", "50",
                     "-n", str(args.requests), "-r", str(args.keys), "-d", "1024",
@@ -1167,10 +1167,41 @@ def command_codspeed_measure(args: argparse.Namespace, ctx: RepoContext) -> int:
             measured = [measure_round("round", index + 1) for index in range(args.rounds)]
             stats = codspeed_request_stats(measured, sum(item["requests"] for item in warmup))
             benchmarks.append({"name": name, "uri": "scripts/versal-util.py::" + name, "config": {}, "stats": stats})
-            diagnostics.append({"name": name, "argv": argv, "warmup": warmup, "rounds": measured})
+            diagnostics.append({"name": name, "server": server, "argv": argv, "warmup": warmup, "rounds": measured})
             print("{}: {:.3f} us/request, min {:.3f}, max {:.3f}, rounds {}, iterations {}".format(
                 name, stats["mean_ns"] / 1000, stats["min_ns"] / 1000, stats["max_ns"] / 1000,
                 stats["rounds"], stats["iter_per_round"]), flush=True)
+    return benchmarks, diagnostics
+
+
+def command_codspeed_measure(args: argparse.Namespace, ctx: RepoContext) -> int:
+    if (not 1 <= args.port <= 65535 or args.keys < 1 or args.requests < 16
+            or args.requests % 16 != 0 or args.rounds < 1
+            or not math.isfinite(args.warmup_sec) or args.warmup_sec < 0
+            or not math.isfinite(args.round_timeout_sec) or args.round_timeout_sec <= 0):
+        raise ToolError("Invalid benchmark options: requests must be a positive multiple of 16; "
+                        "rounds/keys/timeout must be positive and warmup must be finite and nonnegative", EXIT_USAGE)
+    output = ctx.root / "target/codspeed"
+    if not (output / "valkey-benchmark").is_file():
+        raise ToolError("Native benchmark missing; run ci codspeed build first")
+    profile = Path(os.environ.get("CODSPEED_PROFILE_FOLDER", str(output / "profile")))
+    results = profile / "results"
+    results.mkdir(parents=True, exist_ok=True)
+    for filename in ("codspeed-results.json", "metrics.json", "metrics.csv", "comparison.json", "comparison.csv"):
+        remove_path(output / filename)
+    benchmarks, diagnostics = [], []
+    targets = ("versal", "valkey") if args.server == "both" else (args.server,)
+    for server in targets:
+        lifecycle = argparse.Namespace(server=server, port=args.port, keys=args.keys, state_dir=None)
+        if args.server == "both":
+            command_codspeed_start(lifecycle, ctx)
+        try:
+            target_benchmarks, target_diagnostics = measure_codspeed_target(args, ctx, server)
+            benchmarks.extend(target_benchmarks)
+            diagnostics.extend(target_diagnostics)
+        finally:
+            if args.server == "both":
+                command_codspeed_stop(lifecycle, ctx)
     report = {"creator": {"name": "versal-valkey-benchmark", "version": "1.0.0", "pid": os.getpid()},
               "instrument": {"type": "walltime"}, "benchmarks": benchmarks}
     encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
@@ -1181,15 +1212,37 @@ def command_codspeed_measure(args: argparse.Namespace, ctx: RepoContext) -> int:
         encoding="utf-8")
     with (output / "metrics.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("benchmark", "phase", "round", "requests", "elapsed_ns", "ns_per_request", "qps",
+        writer.writerow(("benchmark", "server", "phase", "round", "requests", "elapsed_ns", "ns_per_request", "qps",
                          "latency_avg_ms", "latency_min_ms", "latency_p50_ms", "latency_p95_ms", "latency_p99_ms",
                          "latency_p999_ms", "latency_max_ms"))
         for diagnostic in diagnostics:
             for phase in ("warmup", "rounds"):
                 for index, item in enumerate(diagnostic[phase], 1):
-                    writer.writerow([diagnostic["name"], phase, index, item["requests"], item["elapsed_ns"],
+                    writer.writerow([diagnostic["name"], diagnostic["server"], phase, index, item["requests"], item["elapsed_ns"],
                                      item["elapsed_ns"] / item["requests"], item["qps"]] +
                                     [item["latency_ms"].get(key) for key in ("avg", "min", "p50", "p95", "p99", "p99.9", "max")])
+    comparison = []
+    if args.server == "both":
+        means = {item["name"]: item["stats"]["mean_ns"] for item in benchmarks}
+        for benchmark in benchmarks[:14]:
+            workload = benchmark["name"].split("/", 1)[1]
+            command, pipeline, _unit = workload.split("/")
+            versal_ns = benchmark["stats"]["mean_ns"]
+            valkey_ns = means["valkey-native/" + workload]
+            comparison.append({
+                "command": command, "pipeline": int(pipeline[1:]),
+                "versal_ns_per_request": versal_ns, "valkey_ns_per_request": valkey_ns,
+                "versal_cost_difference_pct": (versal_ns / valkey_ns - 1) * 100,
+            })
+        (output / "comparison.json").write_text(json.dumps({
+            "metric": "elapsed_ns_per_completed_request",
+            "difference": "(versal / valkey - 1) * 100; positive means Versal costs more",
+            "workloads": comparison,
+        }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        with (output / "comparison.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(comparison[0]))
+            writer.writeheader()
+            writer.writerows(comparison)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with Path(summary).open("a", encoding="utf-8") as stream:
@@ -1202,6 +1255,14 @@ def command_codspeed_measure(args: argparse.Namespace, ctx: RepoContext) -> int:
                 stream.write("| {} | {:.3f} | {:.3f} | {:.3f} | {} | {} | {} |\n".format(
                     benchmark["name"], stats["mean_ns"] / 1000, stats["min_ns"] / 1000, stats["max_ns"] / 1000,
                     stats["rounds"], stats["iter_per_round"], stats["warmup_iters"]))
+            if comparison:
+                stream.write("\nVersal versus pinned native Valkey. Positive cost difference means Versal costs more.\n\n"
+                             "| Workload | Versal (us/request) | Valkey (us/request) | Versal cost difference |\n"
+                             "| --- | ---: | ---: | ---: |\n")
+                for item in comparison:
+                    stream.write("| {} / P{} | {:.3f} | {:.3f} | {:+.2f}% |\n".format(
+                        item["command"], item["pipeline"], item["versal_ns_per_request"] / 1000,
+                        item["valkey_ns_per_request"] / 1000, item["versal_cost_difference_pct"]))
     return EXIT_OK
 
 
@@ -1257,8 +1318,28 @@ def codspeed_process_args(pid: int) -> List[str]:
     return shlex.split(result.stdout.strip()) if result.returncode == EXIT_OK else []
 
 
+def codspeed_server_paths(args: argparse.Namespace, ctx: RepoContext) -> Tuple[Path, Path]:
+    server = args.server
+    binary = ctx.root / ("target/release/versal-server" if server == "versal" else "target/codspeed/valkey-server")
+    state = Path(args.state_dir).resolve() if args.state_dir else ctx.root / "target/codspeed" / (
+        "server" if server == "versal" else "valkey")
+    return binary, state
+
+
 def command_codspeed_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
-    state = Path(args.state_dir).resolve() if args.state_dir else ctx.root / "target/codspeed/server"
+    if args.server == "both":
+        if args.state_dir:
+            raise ToolError("--state-dir requires a single server target", EXIT_USAGE)
+        errors = []
+        for server in ("versal", "valkey"):
+            try:
+                command_codspeed_stop(argparse.Namespace(server=server, state_dir=None), ctx)
+            except ToolError as error:
+                errors.append(error.message)
+        if errors:
+            raise ToolError("; ".join(errors))
+        return EXIT_OK
+    server, state = codspeed_server_paths(args, ctx)
     pid_file = state / "server.pid"
     if not pid_file.exists():
         return EXIT_OK
@@ -1271,7 +1352,6 @@ def command_codspeed_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
     command = codspeed_process_args(pid)
     if command:
         marker = str(state / "data")
-        server = ctx.root / "target/release/versal-server"
         is_owned = marker in command and str(server) in command
         if not is_owned and sys.platform.startswith("linux"):
             # Linux rewrites argv to the server's listen address after startup.
@@ -1303,7 +1383,7 @@ def command_codspeed_stop(args: argparse.Namespace, ctx: RepoContext) -> int:
 def command_codspeed_start(args: argparse.Namespace, ctx: RepoContext) -> int:
     if not 1 <= args.port <= 65535 or args.keys < 1:
         raise ToolError("benchmark port must be 1..65535 and keys must be positive", EXIT_USAGE)
-    state = Path(args.state_dir).resolve() if args.state_dir else ctx.root / "target/codspeed/server"
+    server, state = codspeed_server_paths(args, ctx)
     state.mkdir(parents=True, exist_ok=True)
     pid_file = state / "server.pid"
     if pid_file.exists():
@@ -1313,7 +1393,6 @@ def command_codspeed_start(args: argparse.Namespace, ctx: RepoContext) -> int:
             probe.bind(("127.0.0.1", args.port))
         except OSError as error:
             raise ToolError("Benchmark port {} is already in use: {}".format(args.port, error))
-    server = ctx.root / "target/release/versal-server"
     if not server.is_file():
         raise ToolError("Release server missing; run ci codspeed build first")
     data = state / "data"
@@ -1323,7 +1402,7 @@ def command_codspeed_start(args: argparse.Namespace, ctx: RepoContext) -> int:
         remove_path(entry)
     config = state / "server.conf"
     config.write_text(
-        'bind 127.0.0.1\nsave ""\nappendonly no\ndaemonize no\nio-threads 1\nloglevel warning\n',
+        'bind 127.0.0.1\nsave ""\nappendonly no\ndaemonize no\nio-threads 1\nloglevel warning\nset-proc-title no\n',
         encoding="ascii",
     )
     argv = [str(server), str(config), "--port", str(args.port), "--dir", str(data)]
@@ -2610,19 +2689,86 @@ with socket.socket() as listener:
                 unrelated.terminate()
                 unrelated.wait()
                 (state / "server.pid").unlink()
+            (root / "fail-setup").unlink()
+            shutil.copy2(str(root / "target/release/versal-server"), str(root / "target/codspeed/valkey-server"))
+            write_executable(root, "target/codspeed/valkey-benchmark", """#!{python}
+import json
+from pathlib import Path
+import sys
+root = Path(__file__).resolve().parents[2]
+owners = [name for name, state in (("versal", "server"), ("valkey", "valkey"))
+          if (root / "target/codspeed" / state / "server.pid").exists()]
+if len(owners) != 1:
+    sys.exit("exactly one server must be running")
+with (root / "measurements.jsonl").open("a") as output:
+    output.write(json.dumps(owners + sys.argv[1:]) + "\\n")
+if (root / ("fail-" + owners[0])).exists():
+    sys.exit(1)
+command = sys.argv[sys.argv.index("-t") + 1].upper()
+print("====== " + command + " ======")
+print("16 requests completed in 0.10 seconds")
+print("throughput summary: 160.00 requests per second")
+print("latency summary (msec):\\navg min p50 p95 p99 p99.9 max")
+print("0.300 0.020 0.200 0.500 0.800 0.900 1.000")
+""".format(python=sys.executable))
+            paired_args = ["ci", "codspeed", "measure", "--server", "both", "--port", str(port),
+                           "--keys", "4", "--requests", "16", "--rounds", "1", "--warmup-sec", "0"]
+            paired = invoke_cli(paired_args, root)
+            _assert(paired.returncode == EXIT_OK, paired.stderr)
+            paired_report = json.loads(read_text(root / "target/codspeed/codspeed-results.json"))
+            names = [item["name"] for item in paired_report["benchmarks"]]
+            _assert(len(names) == 28 and len(set(names)) == 28, "both targets need unique benchmark identities")
+            _assert(names[0] == "valkey-benchmark/PING_MBULK/P1/per-request", "Versal history must be preserved")
+            _assert(names[14] == "valkey-native/PING_MBULK/P1/per-request", "native target needs its own series")
+            calls = [json.loads(line) for line in read_text(root / "measurements.jsonl").splitlines()]
+            _assert([call[0] for call in calls] == ["versal"] * 28 + ["valkey"] * 28,
+                    "targets must run sequentially, including warmup")
+            _assert([call[1:] for call in calls[:28]] == [call[1:] for call in calls[28:]],
+                    "targets must use identical load-generator arguments")
+            comparison = json.loads(read_text(root / "target/codspeed/comparison.json"))
+            _assert(len(comparison["workloads"]) == 14, "all workloads must have paired comparisons")
+            for item, versal, valkey in zip(comparison["workloads"], paired_report["benchmarks"][:14],
+                                           paired_report["benchmarks"][14:]):
+                expected = (versal["stats"]["mean_ns"] / valkey["stats"]["mean_ns"] - 1) * 100
+                _assert(item["versal_cost_difference_pct"] == expected, "comparison sign must match request cost")
+            _assert((root / "target/codspeed/comparison.csv").is_file(), "paired CSV must be retained")
+            for target in ("server", "valkey"):
+                _assert(not (root / "target/codspeed" / target / "server.pid").exists(), "both servers must stop")
+                config = read_text(root / "target/codspeed" / target / "server.conf")
+                _assert("set-proc-title no\n" in config, "owned processes must retain their argv")
+            # A failed second target must clean up without publishing a partial report.
+            (root / "target/codspeed/codspeed-results.json").unlink()
+            (root / "target/codspeed/comparison.json").unlink()
+            write_fixture(root, "fail-valkey", "")
+            failed_pair = invoke_cli(paired_args, root)
+            _assert(failed_pair.returncode == EXIT_FAILURE, "either target failure must fail the paired run")
+            _assert(not (root / "target/codspeed/codspeed-results.json").exists(), "partial reports must not publish")
+            for target in ("server", "valkey"):
+                _assert(not (root / "target/codspeed" / target / "server.pid").exists(), "failure must clean up")
+            (root / "fail-valkey").unlink()
+            _assert(invoke_cli(arguments, root).returncode == EXIT_OK, "duplicate-start fixture must start")
+            duplicate_pair = invoke_cli(paired_args, root)
+            _assert(duplicate_pair.returncode == EXIT_FAILURE, "paired run must reject existing owned server state")
+            _assert((state / "server.pid").exists(), "duplicate run must preserve the already running server")
+            _assert(invoke_cli(["ci", "codspeed", "stop", "--server", "both"], root).returncode == EXIT_OK,
+                    "combined cleanup must stop both targets")
             write_executable(root, "target/release/versal-server", "#!{}\nimport sys\nsys.exit(2)\n".format(sys.executable))
             exited = invoke_cli(arguments, root)
             _assert(exited.returncode == EXIT_FAILURE, "early server exit must fail preparation")
             _assert(not (state / "server.pid").exists(), "early exit must remove owned PID")
         finally:
-            invoke_cli(["ci", "codspeed", "stop"], root)
+            invoke_cli(["ci", "codspeed", "stop", "--server", "both"], root)
 
     with tempfile.TemporaryDirectory(prefix="versal-codspeed-build-selftest-") as directory:
         root = Path(directory)
         upstream = root / "thirdparty/valkey"
         write_fixture(root, "thirdparty/valkey/src/benchmark.c", "pinned upstream source\n")
+        write_fixture(root, "thirdparty/valkey/src/server.c", "pinned native server\n")
         write_fixture(root, "thirdparty/valkey/src/Makefile",
-                      "valkey-benchmark:\n\tcp benchmark.c valkey-benchmark\n\tchmod +x valkey-benchmark\n")
+                      "valkey-benchmark:\n\ttest '$(MALLOC)' = libc\n\ttouch loader-build\n"
+                      "\tcp benchmark.c valkey-benchmark\n\tchmod +x valkey-benchmark\n"
+                      "valkey-server:\n\ttest ! -e loader-build\n"
+                      "\tcp server.c valkey-server\n\tchmod +x valkey-server\n")
         _assert(run_command(["git", "init", "--quiet"], cwd=upstream).returncode == EXIT_OK, "fixture git init failed")
         _assert(run_command(["git", "add", "src"], cwd=upstream).returncode == EXIT_OK, "fixture staging failed")
         tree = run_command(["git", "write-tree"], cwd=upstream, capture=True)
@@ -2630,7 +2776,9 @@ with socket.socket() as listener:
         # Archive accepts tree objects; no fixture commit or Git identity is needed.
         write_fixture(root, "thirdparty/valkey/.git/HEAD", tree.stdout)
         write_fixture(root, "thirdparty/valkey/src/benchmark.c", "uncommitted source changes\n")
+        write_fixture(root, "thirdparty/valkey/src/server.c", "uncommitted server changes\n")
         compatibility = write_fixture(root, "thirdparty/valkey/src/valkey-benchmark", "staged compatibility binary\n")
+        server_compatibility = write_fixture(root, "thirdparty/valkey/src/valkey-server", "staged Rust server\n")
         write_executable(root, "tools/cargo",
                          "#!{}\nimport sys\nsys.exit(101 if '--locked' in sys.argv else 0)\n".format(sys.executable))
         original_path = os.environ.get("PATH", "")
@@ -2644,6 +2792,9 @@ with socket.socket() as listener:
                 "load generator must be built from the pinned archive")
         _assert(read_text(compatibility) == "staged compatibility binary\n",
                 "benchmark build must preserve Tcl compatibility entries")
+        _assert(read_text(root / "target/codspeed/valkey-server") == "pinned native server\n",
+                "native server must be built from the pinned archive")
+        _assert(read_text(server_compatibility) == "staged Rust server\n", "native build must preserve compatibility server")
 
 
 def selftest_repro_cluster(ctx: RepoContext) -> None:
@@ -2675,6 +2826,29 @@ def selftest_module_layout(_ctx: RepoContext) -> None:
         _assert("uncompiled" in result.stderr, "module-layout must report uncompiled sources")
         _assert("same public type name" in result.stderr, "module-layout must report duplicate types")
         _assert("public mutable context accessor" in result.stderr, "module-layout must reject public context mutators")
+    with tempfile.TemporaryDirectory(prefix="versal-module-layout-targets-") as directory:
+        root = Path(directory)
+        write_fixture(root, "src/lib.rs",
+                      '#[cfg(not(feature = "wasm"))]\nmod host;\n#[cfg(feature = "wasm")]\nmod browser;\n')
+        write_fixture(root, "src/host.rs", "pub fn run() {}\n")
+        write_fixture(root, "src/browser.rs", "mod worker;\n")
+        write_fixture(root, "src/browser/worker.rs", "pub fn dispatch() {}\n")
+        run_command(["git", "init", "-q"], cwd=root, check=True)
+        run_command(["git", "add", "src"], cwd=root, check=True)
+        write_fixture(root, "target/debug/deps/native.d", "target/debug/deps/native.rlib: src/lib.rs src/host.rs\n")
+        native_only = invoke_cli(["check", "module-layout"], root)
+        _assert(native_only.returncode == EXIT_FAILURE, "unbuilt feature modules must still fail")
+        _assert("uncompiled source: src/browser.rs" in native_only.stderr, native_only.stderr)
+        write_fixture(root, "target/wasm32-unknown-unknown/debug/deps/browser.d",
+                      "target/wasm32-unknown-unknown/debug/deps/browser.wasm: "
+                      "src/lib.rs src/browser.rs src/browser/worker.rs\n")
+        combined = invoke_cli(["check", "module-layout"], root)
+        _assert(combined.returncode == EXIT_OK, "cross-target compilation must cover gated modules: " + combined.stderr)
+        write_fixture(root, "src/browser/orphan.rs", "pub fn unused() {}\n")
+        run_command(["git", "add", "src"], cwd=root, check=True)
+        orphan = invoke_cli(["check", "module-layout"], root)
+        _assert(orphan.returncode == EXIT_FAILURE, "cross-target builds must not exempt uncompiled files")
+        _assert("uncompiled source: src/browser/orphan.rs" in orphan.stderr, orphan.stderr)
 
 
 def populate_fake_binaries(root: Path, profile: str = "debug") -> Path:
@@ -3400,9 +3574,11 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--port", type=int, default=16379)
     start.add_argument("--keys", type=int, default=10000)
     start.add_argument("--state-dir")
+    start.add_argument("--server", choices=("versal", "valkey"), default="versal")
     start.set_defaults(handler=command_codspeed_start)
     stop = codspeed_commands.add_parser("stop")
     stop.add_argument("--state-dir")
+    stop.add_argument("--server", choices=("versal", "valkey", "both"), default="versal")
     stop.set_defaults(handler=command_codspeed_stop)
     measure = codspeed_commands.add_parser("measure", help="report per-request walltime and native diagnostics")
     measure.add_argument("--port", type=int, default=16379)
@@ -3411,6 +3587,8 @@ def build_parser() -> argparse.ArgumentParser:
     measure.add_argument("--rounds", type=int, default=3)
     measure.add_argument("--warmup-sec", type=float, default=1.0)
     measure.add_argument("--round-timeout-sec", type=float, default=120.0)
+    measure.add_argument("--server", choices=("versal", "valkey", "both"), default="versal",
+                         help="both manages sequential server startup, preparation and cleanup")
     measure.set_defaults(handler=command_codspeed_measure)
     return parser
 

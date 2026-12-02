@@ -693,7 +693,9 @@ mod tests {
             assert!(packet.len() > CLUSTER_IO_BYTE_BUDGET);
             socket.write_all(&packet).unwrap();
             socket.shutdown(Shutdown::Write).unwrap();
-            backend.transport.wait_readable_for_test(token);
+            backend
+                .transport
+                .wait_pending_bytes_for_test(token, packet.len());
             backend.dispatch_transport_event(
                 ReadyEvent {
                     token,

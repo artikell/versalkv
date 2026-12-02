@@ -347,6 +347,7 @@ fn hosted_blocked_nonempty_polls_follow_four_fixed_rounds() {
 
 #[test]
 fn diskless_rdb_read_hup_only_dispatches_eof_instead_of_source_failure() {
+    let _fork_guard = crate::foundation::io::sys::process::fork_test_guard();
     let mut runtime = ServerWorkerState::new(1).expect("create runtime");
     let pipe =
         crate::foundation::io::sys::fd::pipe(crate::foundation::io::sys::fd::PipeFlags::NONE)
