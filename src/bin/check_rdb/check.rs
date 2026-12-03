@@ -1,4 +1,7 @@
 use crate::constants::RDB_VERSION;
+#[cfg(test)]
+use crate::record::RecordVisitor;
+use crate::record::{RdbRecord, ScanEvent, ScanVisitor};
 use crate::state::{state_now_ms, type_index, RdbState};
 use versal::foundation::io::persistence::codec::types::{
     self, crc64, RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS,
@@ -30,6 +33,7 @@ pub enum RdbCheckPhase {
     ReadFunctions,
     ReadKey,
     ReadObject,
+    Query,
     Checksum,
 }
 
@@ -45,6 +49,7 @@ impl RdbCheckPhase {
             Self::ReadFunctions => "read-functions",
             Self::ReadKey => "read-key",
             Self::ReadObject => "read-object-value",
+            Self::Query => "query",
             Self::Checksum => "check-sum",
         }
     }
@@ -74,21 +79,69 @@ pub struct RdbCheckFailure {
 
 pub type RdbCheckResult = Result<RdbCheckReport, RdbCheckFailure>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Check,
+    Query,
+}
+
 pub fn scan_rdb(data: &[u8]) -> RdbCheckResult {
     scan_rdb_at(data, state_now_ms())
 }
 
 pub fn scan_rdb_at(data: &[u8], now_ms: i64) -> RdbCheckResult {
+    scan_with_visitor(data, now_ms, None)
+}
+
+#[cfg(test)]
+pub fn visit_rdb_at<'v>(
+    data: &[u8],
+    now_ms: i64,
+    visitor: &'v mut RecordVisitor<'v>,
+) -> RdbCheckResult {
+    scan_with_visitor(
+        data,
+        now_ms,
+        Some(&mut |event| match event {
+            ScanEvent::Record(record) => visitor(&record),
+            ScanEvent::Aux { .. } => Ok(()),
+        }),
+    )
+}
+
+pub fn visit_rdb_events_at<'v>(
+    data: &[u8],
+    now_ms: i64,
+    visitor: &'v mut ScanVisitor<'v>,
+) -> RdbCheckResult {
+    scan_with_visitor(data, now_ms, Some(visitor))
+}
+
+fn scan_with_visitor<'v>(
+    data: &[u8],
+    now_ms: i64,
+    visitor: Option<&'v mut ScanVisitor<'v>>,
+) -> RdbCheckResult {
     use versal::foundation::io::persistence::rdb::compression::{
         decode_rdb_stream, CompressionErrorKind,
     };
+    let mode = if visitor.is_some() {
+        ScanMode::Query
+    } else {
+        ScanMode::Check
+    };
     match decode_rdb_stream(data, false) {
         Ok(None) if !data.is_empty() && b"VCS".starts_with(data) => {
-            scan_compressed_failure(data, now_ms, data.len())
+            scan_compressed_failure(data, now_ms, data.len(), mode)
         }
-        Ok(None) => RdbScanner::new(data, now_ms).scan(),
+        Ok(None) => {
+            let mut scanner = RdbScanner::new(data, now_ms, mode);
+            scanner.visitor = visitor;
+            scanner.scan()
+        }
         Ok(Some(decoded)) => {
-            let mut scanner = RdbScanner::new(&decoded.bytes, now_ms);
+            let mut scanner = RdbScanner::new(&decoded.bytes, now_ms, mode);
+            scanner.visitor = visitor;
             scanner.state.physical_offset = Some(decoded.physical_bytes as u64);
             scanner.scan()
         }
@@ -103,11 +156,16 @@ pub fn scan_rdb_at(data: &[u8], now_ms: i64) -> RdbCheckResult {
                 message: error.message().to_string(),
             })
         }
-        Err(error) => scan_compressed_failure(data, now_ms, error.physical_offset),
+        Err(error) => scan_compressed_failure(data, now_ms, error.physical_offset, mode),
     }
 }
 
-fn scan_compressed_failure(data: &[u8], now_ms: i64, physical_offset: usize) -> RdbCheckResult {
+fn scan_compressed_failure(
+    data: &[u8],
+    now_ms: i64,
+    physical_offset: usize,
+    mode: ScanMode,
+) -> RdbCheckResult {
     use versal::foundation::io::compression::{DecodeError, StreamDecoder, StreamKind};
 
     let mut decoder = StreamDecoder::new(StreamKind::Rdb, false);
@@ -127,7 +185,7 @@ fn scan_compressed_failure(data: &[u8], now_ms: i64, physical_offset: usize) -> 
             logical.extend_from_slice(block);
         }
     }
-    let mut scanner = RdbScanner::new(&logical, now_ms);
+    let mut scanner = RdbScanner::new(&logical, now_ms, mode);
     scanner.state.physical_offset = Some(physical_offset as u64);
     let (phase, message) = if !decoder.is_compressed() {
         (
@@ -179,7 +237,8 @@ struct ScanIssue {
     message: String,
 }
 
-struct RdbScanner<'a> {
+struct RdbScanner<'a, 'v> {
+    mode: ScanMode,
     data: &'a [u8],
     pos: usize,
     state: RdbState,
@@ -187,11 +246,15 @@ struct RdbScanner<'a> {
     dbid: u64,
     expiretime: i64,
     now_ms: i64,
+    record_start: Option<usize>,
+    record_prefix_bytes: usize,
+    visitor: Option<&'v mut ScanVisitor<'v>>,
 }
 
-impl<'a> RdbScanner<'a> {
-    fn new(data: &'a [u8], now_ms: i64) -> Self {
+impl<'a, 'v> RdbScanner<'a, 'v> {
+    fn new(data: &'a [u8], now_ms: i64, mode: ScanMode) -> Self {
         Self {
+            mode,
             data,
             pos: 0,
             state: RdbState::new(),
@@ -199,6 +262,9 @@ impl<'a> RdbScanner<'a> {
             dbid: 0,
             expiretime: -1,
             now_ms,
+            record_start: None,
+            record_prefix_bytes: 0,
+            visitor: None,
         }
     }
 
@@ -262,6 +328,7 @@ impl<'a> RdbScanner<'a> {
         })?;
         self.validate_version(version, is_redis)?;
         self.state.rdbver = version;
+        self.state.signature = if is_valkey { "VALKEY" } else { "REDIS" };
         Ok(())
     }
 
@@ -287,18 +354,25 @@ impl<'a> RdbScanner<'a> {
 
     fn scan_opcodes(&mut self) -> Result<(), ScanIssue> {
         loop {
+            let opcode_start = self.pos;
             let opcode =
                 self.read_byte(RdbCheckPhase::ReadType, "Unexpected EOF reading RDB file")?;
             if opcode == RDB_OPCODE_EOF {
                 return Ok(());
             }
-            if self.scan_expiry_opcode(opcode)? || self.scan_structure_opcode(opcode)? {
+            if self.scan_expiry_opcode(opcode)? {
+                self.record_start.get_or_insert(opcode_start);
+                self.record_prefix_bytes += self.pos - opcode_start;
+                continue;
+            }
+            if self.scan_structure_opcode(opcode)? {
                 continue;
             }
             if self.scan_aux_opcode(opcode)? {
                 continue;
             }
-            self.scan_object(opcode)?;
+            let record_start = self.record_start.take().unwrap_or(opcode_start);
+            self.scan_object(opcode, record_start)?;
         }
     }
 
@@ -310,7 +384,7 @@ impl<'a> RdbScanner<'a> {
                     RdbCheckPhase::ReadExpire,
                     "Unexpected EOF reading expire time",
                 )?;
-                self.expiretime = i32::from_be_bytes(bytes.try_into().unwrap()) as i64 * 1000;
+                self.expiretime = i32::from_le_bytes(bytes.try_into().unwrap()) as i64 * 1000;
             }
             RDB_OPCODE_EXPIRETIME_MS => {
                 let bytes = self.take(
@@ -444,11 +518,24 @@ impl<'a> RdbScanner<'a> {
         if key.eq_ignore_ascii_case(b"lua") {
             self.state.lua_scripts += 1;
         }
-        self.notice(format!(
-            "AUX FIELD {} = '{}'",
-            String::from_utf8_lossy(&key),
-            String::from_utf8_lossy(&value)
-        ));
+        if let Some(visitor) = self.visitor.as_mut() {
+            visitor(ScanEvent::Aux {
+                key: &key,
+                value: &value,
+            })
+            .map_err(|message| ScanIssue {
+                phase: RdbCheckPhase::Query,
+                message,
+            })?;
+        }
+        // SQL visitors consume AUX directly and do not use integrity-check notices.
+        if self.mode == ScanMode::Check {
+            self.notice(format!(
+                "AUX FIELD {} = '{}'",
+                String::from_utf8_lossy(&key),
+                String::from_utf8_lossy(&value)
+            ));
+        }
         Ok(())
     }
 
@@ -465,12 +552,15 @@ impl<'a> RdbScanner<'a> {
         Ok(())
     }
 
-    fn scan_object(&mut self, object_type: u8) -> Result<(), ScanIssue> {
+    fn scan_object(&mut self, object_type: u8, record_start: usize) -> Result<(), ScanIssue> {
         if !is_object_type(object_type) {
             let message = classify_unknown_type(object_type, self.state.rdbver);
             return self.fail(RdbCheckPhase::ReadType, message);
         }
+        let key_start = self.pos;
+        let prefix_bytes = std::mem::take(&mut self.record_prefix_bytes);
         let key = self.load_string(RdbCheckPhase::ReadKey, "Unexpected EOF reading key")?;
+        let value_start = self.pos;
         let value = self.load_object(object_type).ok_or_else(|| {
             self.issue(
                 RdbCheckPhase::ReadObject,
@@ -480,6 +570,25 @@ impl<'a> RdbScanner<'a> {
                 ),
             )
         })?;
+        if let Some(visitor) = self.visitor.as_mut() {
+            let record = RdbRecord {
+                record_id: self.state.keys,
+                db: self.dbid,
+                key: &key,
+                object_type,
+                value: &value,
+                expire_at_ms: (self.expiretime != -1).then_some(self.expiretime),
+                analysis_time_ms: self.now_ms,
+                offset: record_start as u64,
+                rdb_bytes: (prefix_bytes + 1 + self.pos - key_start) as u64,
+                key_bytes: (value_start - key_start) as u64,
+                value_bytes: (self.pos - value_start) as u64,
+            };
+            visitor(ScanEvent::Record(record)).map_err(|message| ScanIssue {
+                phase: RdbCheckPhase::Query,
+                message,
+            })?;
+        }
         self.record_object(&value);
         Ok(())
     }

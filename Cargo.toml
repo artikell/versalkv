@@ -45,6 +45,7 @@ wasm-bindgen = { version = "0.2", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tikv-jemallocator = "0.6"
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 criterion = { version = "6", package = "codspeed-criterion-compat", features = ["html_reports"] }

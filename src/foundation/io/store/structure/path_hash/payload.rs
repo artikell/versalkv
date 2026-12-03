@@ -1,6 +1,7 @@
 use bytes::Bytes;
+use std::borrow::Cow;
 
-use super::super::hash::HashLp;
+use super::super::hash::{listpack_values, HashLp};
 use super::super::hashtable::HashTable;
 use crate::foundation::memory::value::HashOps;
 
@@ -53,6 +54,15 @@ impl PathHashPayload {
         }
     }
 
+    /// Sum decoded field and value bytes, excluding storage structure overhead.
+    pub fn content_bytes(&self) -> Option<usize> {
+        match &self.storage {
+            PayloadStorage::Listpack(hash) => listpack_values(hash.raw_bytes())
+                .try_fold(0usize, |total, value| total.checked_add(value?.len())),
+            PayloadStorage::Hashtable { entry_bytes, .. } => Some(*entry_bytes),
+        }
+    }
+
     pub fn entries(&self) -> Vec<(Bytes, Bytes)> {
         match &self.storage {
             PayloadStorage::Listpack(hash) => hash
@@ -65,6 +75,24 @@ impl PathHashPayload {
                 .map(|(field, value)| (field.clone(), value.clone()))
                 .collect(),
         }
+    }
+
+    /// Borrow string fields and values; compact integers own decimal bytes.
+    pub fn iter(&self) -> impl Iterator<Item = Option<(Cow<'_, [u8]>, Cow<'_, [u8]>)>> {
+        let (mut table, mut packed) = match &self.storage {
+            PayloadStorage::Listpack(hash) => (None, Some(listpack_values(hash.raw_bytes()))),
+            PayloadStorage::Hashtable { hash, .. } => (Some(hash.iter()), None),
+        };
+        std::iter::from_fn(move || {
+            if let Some(table) = &mut table {
+                return table.next().map(|(field, value)| {
+                    Some((Cow::Borrowed(field.as_ref()), Cow::Borrowed(value.as_ref())))
+                });
+            }
+            let packed = packed.as_mut()?;
+            let field = packed.next()?;
+            Some(field.zip(packed.next().flatten()))
+        })
     }
 
     /// Compact payloads finish in one call. Promoted payloads scan their
