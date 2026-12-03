@@ -1413,6 +1413,36 @@ fn output_formats_escape_headers_and_cells() {
 }
 
 #[test]
+fn unordered_limit_retention_stays_within_budget() {
+    let value = Robj::string_raw(vec![b'x'; 1024]);
+    for limit in [0, 1, 100] {
+        let sql = format!("SELECT * FROM data LIMIT {limit}");
+        let mut query = Query::parse_at_with_memory_limit(&sql, 1000, 1024 * 1024).unwrap();
+        for id in 0..10_000 {
+            query.push(&record(b"k", &value, id)).unwrap();
+        }
+        let result = query.finish().unwrap();
+        assert_eq!(result.rows.len(), limit);
+        for (id, row) in result.rows.iter().enumerate() {
+            assert_eq!(row.values[0], Cell::Int(id as i64));
+        }
+    }
+}
+
+#[test]
+fn unordered_limit_retention_keeps_late_projection_errors_terminal() {
+    let value = Robj::string("x");
+    for limit in [0, 1] {
+        let sql = format!("SELECT 1/(2-record_id) FROM data LIMIT {limit}");
+        let mut query = Query::parse_at(&sql, 1000).unwrap();
+        query.push(&record(b"k", &value, 0)).unwrap();
+        query.push(&record(b"k", &value, 1)).unwrap();
+        assert!(query.push(&record(b"k", &value, 2)).is_err());
+        assert!(query.finish().is_err());
+    }
+}
+
+#[test]
 fn query_memory_limits_are_independent_for_results_and_groups() {
     let value = Robj::string_raw(vec![b'x'; 128 * 1024]);
     for sql in [

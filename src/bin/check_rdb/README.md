@@ -396,6 +396,11 @@ The complete RDB is scanned and validated before results are published.
 later records. Invalid casts, integer overflow, division by zero, corrupt
 input, and budget failures produce an error instead of partial results.
 
+For ungrouped queries without `ORDER BY`, `LIMIT` bounds the number of retained
+matching result rows. Later records are still validated and evaluated, and
+their temporary values remain subject to the query budget. Sorting and grouping
+may require retaining all matching rows or groups.
+
 SQL `NULL` is an empty cell. Add `IS NULL` when you need to distinguish it
 from empty text. Ungrouped aggregate queries over empty input return zero
 for `COUNT` and `NULL` for other aggregates. Queries with `GROUP BY` return

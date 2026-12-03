@@ -54,6 +54,61 @@ fn check_aof_process_reports_valid_file_and_success_exit() {
 }
 
 #[test]
+fn check_rdb_sql_unordered_limit_retention_stays_within_budget() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    let mut data = b"REDIS0004".to_vec();
+    for _ in 0..2000 {
+        data.extend_from_slice(b"\x00\x01k\x80");
+        data.extend_from_slice(&2048u32.to_be_bytes());
+        data.resize(data.len() + 2048, b'a');
+    }
+    data.push(0xff);
+    fs::write(&input, data).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .env("VERSAL_RDB_QUERY_MEMORY_MB", "1")
+        .arg(&input)
+        .args(["--sql", "select * from data limit 100", "--format", "csv"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 101);
+    for (id, line) in text.lines().skip(1).enumerate() {
+        assert_eq!(line.split(',').next().unwrap(), id.to_string());
+    }
+}
+
+#[test]
+fn check_rdb_sql_unordered_limit_retention_preserves_tail_validation() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    let report = directory.path().join("result.csv");
+    let mut data = b"REDIS0004".to_vec();
+    for _ in 0..200 {
+        data.extend_from_slice(b"\x00\x01k\x01v");
+    }
+    data.push(127);
+    fs::write(&input, data).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .env("VERSAL_RDB_QUERY_MEMORY_MB", "1")
+        .arg(&input)
+        .args(["--sql", "SELECT * FROM data LIMIT 100", "--output"])
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid object type: 127"));
+    assert!(!report.exists());
+}
+
+#[test]
 fn check_rdb_sql_memory_env_rejects_invalid_values_before_reading_input() {
     let directory = TempDir::new();
     let input = directory.path().join("missing.rdb");

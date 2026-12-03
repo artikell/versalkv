@@ -246,6 +246,16 @@ impl Query {
     }
 
     fn store_row(&mut self, mut row: Row) -> Result<(), String> {
+        // Later records are still evaluated; retain only the unordered result prefix.
+        if !self.plan.is_grouped
+            && self.plan.order.is_empty()
+            && self
+                .plan
+                .limit
+                .is_some_and(|limit| self.rows.len() >= limit)
+        {
+            return Ok(());
+        }
         let row_bytes = row.memory_bytes();
         if self.rows.len() == self.rows.capacity() {
             let capacity = self

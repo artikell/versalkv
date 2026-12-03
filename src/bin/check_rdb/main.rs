@@ -89,6 +89,8 @@ SQL:
   FROM data selects key records; FROM meta selects metadata properties as rows.
   Each AUX is one row; file-summary properties exist even for an empty dataset.
   All output is published only after complete file validation.
+  LIMIT bounds retained rows for ungrouped queries without ORDER BY.
+  Later records are still validated and evaluated.
   FROM is required for every SELECT, including constants and aggregates.
   Use FROM data or FROM meta; FROM rdb remains a compatibility alias for data.
   Keys and JSON values remain binary-safe. SQL never modifies the RDB.
