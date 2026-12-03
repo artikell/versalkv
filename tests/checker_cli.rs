@@ -54,6 +54,160 @@ fn check_aof_process_reports_valid_file_and_success_exit() {
 }
 
 #[test]
+fn check_rdb_sql_memory_env_rejects_invalid_values_before_reading_input() {
+    let directory = TempDir::new();
+    let input = directory.path().join("missing.rdb");
+    for value in [
+        "",
+        "0",
+        "-1",
+        "+1",
+        "1.5",
+        "1GiB",
+        " 64",
+        "64 ",
+        "18446744073709551615",
+        "18446744073709551616",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+            .env("VERSAL_RDB_QUERY_MEMORY_MB", value)
+            .arg(&input)
+            .args(["--sql", "SELECT COUNT(*) FROM data"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{value:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("VERSAL_RDB_QUERY_MEMORY_MB"),
+            "{value:?}: {stderr}"
+        );
+        assert!(!stderr.contains("Cannot read"), "{value:?}: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn check_rdb_sql_memory_env_rejects_non_utf8_values() {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = TempDir::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .env(
+            "VERSAL_RDB_QUERY_MEMORY_MB",
+            std::ffi::OsStr::from_bytes(b"\xff"),
+        )
+        .arg(directory.path().join("missing.rdb"))
+        .args(["--sql", "SELECT COUNT(*) FROM data"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("VERSAL_RDB_QUERY_MEMORY_MB"));
+}
+
+#[test]
+fn check_rdb_sql_memory_env_can_lower_the_default_budget() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    let length = 2 * 1024 * 1024;
+    let mut data = b"REDIS0004\x00\x01k\x80".to_vec();
+    data.extend_from_slice(&(length as u32).to_be_bytes());
+    data.resize(data.len() + length, b'a');
+    data.push(0xff);
+    fs::write(&input, data).unwrap();
+
+    for (limit, should_succeed) in [(None, true), (Some("1"), false), (Some("4"), true)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"));
+        command.env_remove("VERSAL_RDB_QUERY_MEMORY_MB");
+        if let Some(limit) = limit {
+            command.env("VERSAL_RDB_QUERY_MEMORY_MB", limit);
+        }
+        let output = command
+            .arg(&input)
+            .args(["--sql", "SELECT value FROM data", "--format", "csv"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            should_succeed,
+            "{limit:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if should_succeed {
+            assert!(output.stderr.is_empty());
+            assert!(output.stdout.len() > length);
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("memory budget exceeded"));
+        }
+    }
+}
+
+#[test]
+fn check_rdb_sql_memory_env_allows_json_above_the_default_budget() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    let report = directory.path().join("result.csv");
+    let length = 12 * 1024 * 1024;
+    let mut data = b"REDIS0004\x00\x01k\x80".to_vec();
+    data.extend_from_slice(&(length as u32).to_be_bytes());
+    data.resize(data.len() + length, 0);
+    data.push(0xff);
+    fs::write(&input, data).unwrap();
+
+    for (limit, should_succeed) in [(None, false), (Some("128"), true)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"));
+        command.env_remove("VERSAL_RDB_QUERY_MEMORY_MB");
+        if let Some(limit) = limit {
+            command.env("VERSAL_RDB_QUERY_MEMORY_MB", limit);
+        }
+        let output = command
+            .arg(&input)
+            .args([
+                "--sql",
+                "SELECT value FROM data",
+                "--format",
+                "csv",
+                "--output",
+            ])
+            .arg(&report)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            should_succeed,
+            "{limit:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+        if should_succeed {
+            assert!(output.stderr.is_empty());
+            assert!(fs::metadata(&report).unwrap().len() > 64 * 1024 * 1024);
+        } else {
+            assert!(!report.exists());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("memory budget exceeded"));
+        }
+    }
+}
+
+#[test]
+fn check_rdb_sql_memory_env_does_not_affect_integrity_checks() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    fs::write(&input, b"REDIS0004\xff").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .env("VERSAL_RDB_QUERY_MEMORY_MB", "invalid")
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn check_rdb_sql_selects_data_and_meta_as_separate_tables() {
     let directory = TempDir::new();
     let path = directory.path().join("dump.rdb");

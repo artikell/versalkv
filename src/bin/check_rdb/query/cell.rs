@@ -2,7 +2,7 @@ use sqlparser::ast::BinaryOperator as Op;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-pub(super) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 pub(super) const JSON_OVERHEAD: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -250,7 +250,7 @@ impl Budget {
             .checked_add(bytes)
             .ok_or("Query memory budget exceeded")?;
         if used > self.limit {
-            return Err("Query memory budget exceeded (64 MiB)".into());
+            return Err("Query memory budget exceeded".into());
         }
         self.used = used;
         Ok(())

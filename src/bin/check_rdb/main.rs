@@ -55,6 +55,14 @@ Options:
                      SQL creates a new result file; existing files are never replaced.
                      SQL stdout contains only the result table; errors go to stderr.
 
+Environment:
+  VERSAL_RDB_QUERY_MEMORY_MB
+                     SQL memory budget in MiB (default: 64).
+                     Must be a positive decimal integer; invalid or overflowing values fail.
+                     Applies to plans, result rows, grouping state, and expression temporaries.
+                     Input and decoded RDB storage are outside this budget.
+                     Integrity checks do not use this setting.
+
 Formats:
   table              Check: tab-separated metrics. SQL: aligned columns with a header.
   info               [info] prefix, with metric name and count separated by a colon.

@@ -1,5 +1,7 @@
 use super::aggregate::{AggregateKind, AggregateSpec};
-use super::cell::{Cell, MEMORY_LIMIT};
+use super::cell::Cell;
+#[cfg(test)]
+use super::cell::MEMORY_LIMIT;
 use super::expr::{Function as Scalar, Measure, Node};
 use super::schema::Table;
 use sqlparser::ast::*;
@@ -41,7 +43,12 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub fn parse(sql: &str) -> Result<Self, String> {
+        Self::parse_with_memory_limit(sql, MEMORY_LIMIT)
+    }
+
+    pub fn parse_with_memory_limit(sql: &str, memory_limit: usize) -> Result<Self, String> {
         if sql.len() > 64 * 1024 {
             return Err("SQL input exceeds the 64 KiB limit".into());
         }
@@ -50,14 +57,14 @@ impl Plan {
             std::thread::Builder::new()
                 .name("rdb-sql-parser".into())
                 .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(scope, || Self::parse_inner(sql))
+                .spawn_scoped(scope, || Self::parse_inner(sql, memory_limit))
                 .map_err(|error| format!("Cannot start SQL parser: {error}"))?
                 .join()
                 .map_err(|_| "SQL parser thread failed".to_string())?
         })
     }
 
-    fn parse_inner(sql: &str) -> Result<Self, String> {
+    fn parse_inner(sql: &str, memory_limit: usize) -> Result<Self, String> {
         let tokens = Tokenizer::new(&GenericDialect {}, sql)
             .tokenize_with_location()
             .map_err(|error| error.to_string())?;
@@ -99,6 +106,7 @@ impl Plan {
             aggregates: Vec::new(),
             nodes: 0,
             memory_bytes: 0,
+            memory_limit,
         };
         let selection = select
             .selection
@@ -241,6 +249,7 @@ struct Compiler {
     aggregates: Vec<AggregateSpec>,
     nodes: usize,
     memory_bytes: usize,
+    memory_limit: usize,
 }
 
 impl Compiler {
@@ -257,9 +266,12 @@ impl Compiler {
         self.memory_bytes = self
             .memory_bytes
             .checked_add(bytes)
-            .ok_or("Query plan memory budget exceeded (64 MiB)")?;
-        if self.memory_bytes > MEMORY_LIMIT {
-            return Err("Query plan memory budget exceeded (64 MiB)".into());
+            .ok_or("Query plan memory budget exceeded")?;
+        if self.memory_bytes > self.memory_limit {
+            return Err(format!(
+                "Query plan memory budget exceeded (limit: {} bytes)",
+                self.memory_limit
+            ));
         }
         Ok(())
     }

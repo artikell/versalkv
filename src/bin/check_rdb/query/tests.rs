@@ -1413,6 +1413,44 @@ fn output_formats_escape_headers_and_cells() {
 }
 
 #[test]
+fn query_memory_limits_are_independent_for_results_and_groups() {
+    let value = Robj::string_raw(vec![b'x'; 128 * 1024]);
+    for sql in [
+        "SELECT value FROM data",
+        "SELECT record_id,MIN(value) FROM data GROUP BY record_id",
+    ] {
+        let mut small = Query::parse_at_with_memory_limit(sql, 1000, 1024 * 1024).unwrap();
+        let mut large = Query::parse_at_with_memory_limit(sql, 1000, 4 * 1024 * 1024).unwrap();
+        let mut has_small_failed = false;
+        for id in 0..10 {
+            let row = record(b"k", &value, id);
+            large.push(&row).unwrap();
+            if !has_small_failed {
+                has_small_failed = small.push(&row).is_err();
+            }
+        }
+        assert!(has_small_failed, "{sql}");
+        assert!(small.finish().is_err());
+        assert_eq!(large.finish().unwrap().rows.len(), 10, "{sql}");
+    }
+}
+
+#[test]
+fn query_plan_uses_the_configured_memory_limit() {
+    let sql = "SELECT key FROM data";
+    let required = Plan::parse(sql).unwrap().memory_bytes;
+    let error = match Query::parse_at_with_memory_limit(sql, 1000, required - 1) {
+        Ok(_) => panic!("An undersized plan budget must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("Query plan memory budget exceeded"),
+        "{error}"
+    );
+    assert!(Query::parse_at_with_memory_limit(sql, 1000, required).is_ok());
+}
+
+#[test]
 fn stored_output_and_group_accumulators_enforce_real_budget() {
     let value = Robj::string_raw(vec![b'x'; 512 * 1024]);
     for sql in [

@@ -403,9 +403,23 @@ no rows for empty input.
 
 SQL is limited to 64 KiB, expression depth to 64, and query plans to 4096
 expression nodes. Plans, result rows, grouping state, and expression
-temporaries share a 64 MiB budget. JSON is encoded only when referenced,
-shared references are counted once, and released temporary allocations
-return their budget. Values exceeding the budget fail rather than truncate.
+temporaries share a configurable budget, defaulting to 64 MiB. JSON is encoded
+only when referenced, shared references are counted once, and released temporary
+allocations return their budget. Values exceeding the budget fail rather than truncate.
+
+Set `VERSAL_RDB_QUERY_MEMORY_MB` to change the SQL budget in MiB. For example,
+run a query with a 512 MiB budget:
+
+```bash
+VERSAL_RDB_QUERY_MEMORY_MB=512 target/debug/versal-check-rdb dump.rdb \
+  --sql "SELECT key, type, rdb_bytes FROM data ORDER BY rdb_bytes DESC LIMIT 20"
+```
+
+The variable accepts only a positive decimal integer, without a unit suffix.
+Empty values, zero, negative numbers, fractions, whitespace, and values that
+overflow the platform's byte-count range are rejected before reading the input
+RDB. When the variable is unset, the default remains 64 MiB. It applies only to
+SQL queries; ordinary integrity checks and statistics ignore it.
 
 The query budget is not a process-memory cap: input files, decompressed data,
 the scanner's current decoded object, parser stack, and allocator overhead

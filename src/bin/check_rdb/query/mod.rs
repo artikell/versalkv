@@ -1,7 +1,7 @@
 use crate::record::{RdbRecord, ScanEvent};
 use crate::state::RdbState;
 use aggregate::Accumulator;
-use cell::{retained_payload_bytes, Budget, Cell, MEMORY_LIMIT};
+use cell::{retained_payload_bytes, Budget, Cell};
 use expr::{Eval, RowSource};
 use metadata::{Metadata, MetadataValue};
 use plan::{Order, Plan};
@@ -20,6 +20,8 @@ mod output;
 mod plan;
 mod schema;
 
+pub use cell::MEMORY_LIMIT;
+
 pub enum QueryFormat {
     Table,
     Csv,
@@ -34,6 +36,7 @@ pub struct Query {
     groups: BTreeMap<Vec<Cell>, Group>,
     analysis_time_ms: i64,
     memory_bytes: usize,
+    memory_limit: usize,
     failure: Option<String>,
 }
 
@@ -78,8 +81,17 @@ impl Query {
     }
 
     /// Use the same fixed timestamp when constructing the query and scanning records.
+    #[cfg(test)]
     pub fn parse_at(sql: &str, analysis_time_ms: i64) -> Result<Self, String> {
-        let plan = Plan::parse(sql)?;
+        Self::parse_at_with_memory_limit(sql, analysis_time_ms, MEMORY_LIMIT)
+    }
+
+    pub fn parse_at_with_memory_limit(
+        sql: &str,
+        analysis_time_ms: i64,
+        memory_limit: usize,
+    ) -> Result<Self, String> {
+        let plan = Plan::parse_with_memory_limit(sql, memory_limit)?;
         let memory_bytes = plan.memory_bytes;
         Ok(Self {
             plan,
@@ -87,6 +99,7 @@ impl Query {
             groups: BTreeMap::new(),
             analysis_time_ms,
             memory_bytes,
+            memory_limit,
             failure: None,
         })
     }
@@ -153,7 +166,7 @@ impl Query {
             groups: &[],
             aggregates: &[],
             analysis_time_ms: self.analysis_time_ms,
-            budget: Budget::new(MEMORY_LIMIT.saturating_sub(self.memory_bytes)),
+            budget: Budget::new(self.memory_limit.saturating_sub(self.memory_bytes)),
             value_length: None,
             value_json: None,
         };
@@ -205,7 +218,7 @@ impl Query {
                     .get()
                     .memory_bytes(entry.key(), entry.key().capacity());
                 self.memory_bytes = self.memory_bytes - old + new;
-                check_memory(self.memory_bytes)?;
+                check_memory(self.memory_bytes, self.memory_limit)?;
             }
             Entry::Vacant(entry) => {
                 eval.budget
@@ -224,7 +237,7 @@ impl Query {
                     state.push(spec.kind, value)?;
                 }
                 let bytes = group.memory_bytes(entry.key(), entry.key().capacity());
-                check_memory(self.memory_bytes + bytes)?;
+                check_memory(self.memory_bytes + bytes, self.memory_limit)?;
                 self.memory_bytes += bytes;
                 entry.insert(group);
             }
@@ -242,14 +255,14 @@ impl Query {
                 .checked_mul(2)
                 .ok_or("Query memory budget exceeded")?;
             let extra = (capacity - self.rows.capacity()) * size_of::<Row>();
-            check_memory(self.memory_bytes + extra + row_bytes)?;
+            check_memory(self.memory_bytes + extra + row_bytes, self.memory_limit)?;
             let old = self.rows.capacity();
             self.rows
                 .try_reserve_exact(capacity - self.rows.len())
                 .map_err(|_| "Cannot allocate query result rows")?;
             self.memory_bytes += (self.rows.capacity() - old) * size_of::<Row>();
         }
-        check_memory(self.memory_bytes + row_bytes)?;
+        check_memory(self.memory_bytes + row_bytes, self.memory_limit)?;
         self.memory_bytes += row_bytes;
         row.ordinal = self.rows.len();
         self.rows.push(row);
@@ -273,7 +286,7 @@ impl Query {
             while let Some((key, group)) = self.groups.pop_first() {
                 let bytes = group.memory_bytes(&key, key.capacity());
                 let aggregate_bytes = group.accumulators.len() * size_of::<Cell>();
-                check_memory(self.memory_bytes + aggregate_bytes)?;
+                check_memory(self.memory_bytes + aggregate_bytes, self.memory_limit)?;
                 let aggregates = group
                     .accumulators
                     .into_iter()
@@ -286,7 +299,8 @@ impl Query {
                     aggregates: &aggregates,
                     analysis_time_ms: self.analysis_time_ms,
                     budget: Budget::new(
-                        MEMORY_LIMIT.saturating_sub(self.memory_bytes + aggregate_bytes),
+                        self.memory_limit
+                            .saturating_sub(self.memory_bytes + aggregate_bytes),
                     ),
                     value_length: None,
                     value_json: None,
@@ -350,9 +364,11 @@ fn evaluate_row(plan: &Plan, eval: &mut Eval<'_, '_>) -> Result<Row, String> {
     })
 }
 
-fn check_memory(bytes: usize) -> Result<(), String> {
-    if bytes > MEMORY_LIMIT {
-        return Err("Query memory budget exceeded (64 MiB)".into());
+fn check_memory(bytes: usize, memory_limit: usize) -> Result<(), String> {
+    if bytes > memory_limit {
+        return Err(format!(
+            "Query memory budget exceeded (limit: {memory_limit} bytes)"
+        ));
     }
     Ok(())
 }

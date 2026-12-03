@@ -1,6 +1,6 @@
 use crate::check::visit_rdb_events_at;
 use crate::cli::{RdbCheckOptions, RdbOutputFormat, RdbSqlInput};
-use crate::query::{Query, QueryFormat, QueryResult};
+use crate::query::{Query, QueryFormat, QueryResult, MEMORY_LIMIT};
 use crate::state::state_now_ms;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SQL_BYTES: usize = 64 * 1024;
+const MEMORY_ENV: &str = "VERSAL_RDB_QUERY_MEMORY_MB";
+const MIB: usize = 1024 * 1024;
 
 pub fn execute(options: &RdbCheckOptions, input: &RdbSqlInput) -> Result<(), String> {
+    let memory_limit = read_memory_limit()?;
     let sql = read_sql(input)?;
     let analysis_time_ms = state_now_ms();
-    let mut query = Query::parse_at(&sql, analysis_time_ms)?;
+    let mut query = Query::parse_at_with_memory_limit(&sql, analysis_time_ms, memory_limit)?;
     let data = fs::read(&options.file)
         .map_err(|error| format!("Cannot read {}: {error}", options.file.display()))?;
     let report = visit_rdb_events_at(&data, analysis_time_ms, &mut |event| {
@@ -42,6 +45,27 @@ pub fn execute(options: &RdbCheckOptions, input: &RdbSqlInput) -> Result<(), Str
             .write(format, &mut io::stdout().lock())
             .map_err(|error| format!("Cannot write query output: {error}"))
     }
+}
+
+fn read_memory_limit() -> Result<usize, String> {
+    let error = format!(
+        "{MEMORY_ENV} must be a positive integer in MiB (maximum {})",
+        usize::MAX / MIB
+    );
+    let value = match std::env::var(MEMORY_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(MEMORY_LIMIT),
+        Err(std::env::VarError::NotUnicode(_)) => return Err(error),
+    };
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(error);
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0)
+        .and_then(|value| value.checked_mul(MIB))
+        .ok_or(error)
 }
 
 fn read_sql(input: &RdbSqlInput) -> Result<String, String> {
