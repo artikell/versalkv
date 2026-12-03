@@ -2,7 +2,7 @@ use super::aggregate::{AggregateKind, AggregateSpec};
 use super::cell::Cell;
 #[cfg(test)]
 use super::cell::MEMORY_LIMIT;
-use super::expr::{Function as Scalar, Measure, Node};
+use super::expr::{Function as Scalar, Node, RecordOperator};
 use super::schema::Table;
 use sqlparser::ast::*;
 use sqlparser::dialect::GenericDialect;
@@ -361,14 +361,14 @@ impl Compiler {
                     .iter()
                     .position(|column| *column == name)
                     .map(|index| self.table.column_index(index));
-                let measurement = Measure::from_name(&name)
-                    .filter(|measure| self.table == Table::Data && measure.argument_count() == 0);
+                let operator = RecordOperator::from_name(&name)
+                    .filter(|operator| self.table == Table::Data && operator.argument_count() == 0);
                 if names == Names::Groups {
                     if let Some(index) = column {
                         return Ok(Node::Column(index));
                     }
-                    if let Some(measurement) = measurement {
-                        return Ok(Node::Call(Scalar::Measure(measurement), Vec::new()));
+                    if let Some(operator) = operator {
+                        return Ok(Node::Call(Scalar::Record(operator), Vec::new()));
                     }
                 }
                 if names != Names::Columns {
@@ -393,8 +393,7 @@ impl Compiler {
                 column
                     .map(Node::Column)
                     .or_else(|| {
-                        measurement
-                            .map(|measurement| Node::Call(Scalar::Measure(measurement), Vec::new()))
+                        operator.map(|operator| Node::Call(Scalar::Record(operator), Vec::new()))
                     })
                     .ok_or_else(|| format!("Unknown column {name}"))
             }
@@ -651,12 +650,12 @@ impl Compiler {
             self.aggregates.push(AggregateSpec { kind, argument });
             return Ok(Node::Aggregate(slot));
         }
-        let (scalar, min, max) = if let Some(measure) = Measure::from_name(&name) {
+        let (scalar, min, max) = if let Some(operator) = RecordOperator::from_name(&name) {
             if self.table != Table::Data {
                 return Err(format!("{name} is only supported for the data table"));
             }
-            let count = measure.argument_count();
-            (Scalar::Measure(measure), count, count)
+            let count = operator.argument_count();
+            (Scalar::Record(operator), count, count)
         } else {
             match name.as_str() {
                 "split_part" => (Scalar::SplitPart, 3, 3),

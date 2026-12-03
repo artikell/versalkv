@@ -8,14 +8,16 @@ use std::sync::Arc;
 
 /// Record-bound operators share registration and grouping rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Measure {
+pub(super) enum RecordOperator {
+    Value,
     ValueLength,
     ValueBytes,
 }
 
-impl Measure {
+impl RecordOperator {
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
+            "value" => Some(Self::Value),
             "value_length" => Some(Self::ValueLength),
             "value_bytes" => Some(Self::ValueBytes),
             _ => None,
@@ -24,6 +26,7 @@ impl Measure {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Value => "value",
             Self::ValueLength => "value_length",
             Self::ValueBytes => "value_bytes",
         }
@@ -31,14 +34,14 @@ impl Measure {
 
     pub fn argument_count(self) -> usize {
         match self {
-            Self::ValueLength | Self::ValueBytes => 0,
+            Self::Value | Self::ValueLength | Self::ValueBytes => 0,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Function {
-    Measure(Measure),
+    Record(RecordOperator),
     SplitPart,
     Substr,
     Length,
@@ -135,10 +138,10 @@ impl Node {
                 column_name(*index)
             ));
         }
-        if let Self::Call(Function::Measure(measure), _) = self {
+        if let Self::Call(Function::Record(operator), _) = self {
             return Err(format!(
                 "Non-aggregate operator {} is not covered by GROUP BY",
-                measure.name()
+                operator.name()
             ));
         }
         for child in self.children_mut() {
@@ -315,15 +318,6 @@ impl Eval<'_, '_> {
             "key_raw" => self.budget.bytes(record.key),
             "type" => self.budget.text(record.value.type_name()),
             "encoding" => self.budget.text(encoding(record.object_type)?),
-            "value" => {
-                if self.value_json.is_none() {
-                    self.value_json = Some(super::json::encode(record.value, &mut self.budget)?);
-                }
-                match &self.value_json {
-                    Some(value) => Ok(Cell::Json(Arc::clone(value))),
-                    None => Err("Missing encoded JSON value".into()),
-                }
-            }
             "elements" if record.value.is_string() => Ok(Cell::Int(1)),
             "elements" => Cell::integer(match record.value.as_collection() {
                 Some(collection) => collection.len() as u64,
@@ -351,15 +345,28 @@ impl Eval<'_, '_> {
         }
     }
 
-    fn measure(&mut self, measure: Measure, arguments: &[Cell]) -> Result<Cell, String> {
-        if arguments.len() != measure.argument_count() {
-            return Err(format!("Invalid argument count for {}", measure.name()));
+    fn record_operator(
+        &mut self,
+        operator: RecordOperator,
+        arguments: &[Cell],
+    ) -> Result<Cell, String> {
+        if arguments.len() != operator.argument_count() {
+            return Err(format!("Invalid argument count for {}", operator.name()));
         }
         let RowSource::Data(record) = &self.source else {
-            return Err("Measurement operator used outside a data row".into());
+            return Err("Record operator used outside a data row".into());
         };
-        match measure {
-            Measure::ValueLength => {
+        match operator {
+            RecordOperator::Value => {
+                if self.value_json.is_none() {
+                    self.value_json = Some(super::json::encode(record.value, &mut self.budget)?);
+                }
+                match &self.value_json {
+                    Some(value) => Ok(Cell::Json(Arc::clone(value))),
+                    None => Err("Missing encoded JSON value".into()),
+                }
+            }
+            RecordOperator::ValueLength => {
                 let length = match self.value_length {
                     Some(length) => length,
                     None => {
@@ -370,7 +377,7 @@ impl Eval<'_, '_> {
                 };
                 Cell::integer(length)
             }
-            Measure::ValueBytes => Cell::integer(record.value_bytes),
+            RecordOperator::ValueBytes => Cell::integer(record.value_bytes),
         }
     }
 
@@ -431,7 +438,7 @@ impl Eval<'_, '_> {
 
     fn call(&mut self, function: &Function, values: Vec<Cell>) -> Result<Cell, String> {
         match function {
-            Function::Measure(measure) => return self.measure(*measure, &values),
+            Function::Record(operator) => return self.record_operator(*operator, &values),
             Function::AnalysisTime => return Ok(Cell::Int(self.analysis_time_ms)),
             _ => {}
         }
@@ -532,7 +539,7 @@ impl Eval<'_, '_> {
                         .map_err(|_| "Invalid DOUBLE cast")?,
                 ),
             },
-            Function::Coalesce | Function::AnalysisTime | Function::Measure(_) => {
+            Function::Coalesce | Function::AnalysisTime | Function::Record(_) => {
                 Err("Invalid function evaluation".into())
             }
         }

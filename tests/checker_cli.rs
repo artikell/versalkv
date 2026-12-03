@@ -54,6 +54,49 @@ fn check_aof_process_reports_valid_file_and_success_exit() {
 }
 
 #[test]
+fn check_rdb_sql_value_operator_is_required_for_json_in_wildcard_queries() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    let mut data = b"REDIS0004\x00\x01k\x80".to_vec();
+    data.extend_from_slice(&(512u32 * 1024).to_be_bytes());
+    data.resize(data.len() + 512 * 1024, 0);
+    data.push(0xff);
+    fs::write(&input, data).unwrap();
+    for sql in ["SELECT * FROM data", "SELECT d.* FROM data AS d"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+            .env("VERSAL_RDB_QUERY_MEMORY_MB", "1")
+            .arg(&input)
+            .args(["--sql", sql, "--format", "csv"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        let headers: Vec<_> = text.lines().next().unwrap().split(',').collect();
+        assert_eq!(headers.len(), 14);
+        assert!(!headers.contains(&"value"));
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+        .env("VERSAL_RDB_QUERY_MEMORY_MB", "1")
+        .arg(&input)
+        .args([
+            "--sql",
+            "SELECT *,value() AS value FROM data",
+            "--format",
+            "csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("memory budget exceeded"));
+}
+
+#[test]
 fn check_rdb_sql_unordered_limit_retention_stays_within_budget() {
     let directory = TempDir::new();
     let input = directory.path().join("dump.rdb");
@@ -535,18 +578,28 @@ fn check_rdb_help_succeeds_without_opening_an_input_file() {
                 "missing field description for {field}"
             );
         }
-        assert!(stdout.contains("SQL measurement operators:"));
-        for operator in ["value_length()", "value_bytes()"] {
+        assert!(stdout.contains("SQL record operators:"));
+        for operator in ["value()", "value_length()", "value_bytes()"] {
             assert!(
                 stdout.lines().any(|line| {
                     line.split_whitespace().next() == Some(operator)
                         && line.split_whitespace().count() >= 4
                 }),
-                "missing measurement operator description for {operator}"
+                "missing record operator description for {operator}"
             );
         }
+        let data_fields = stdout
+            .split_once("SQL fields: data\n")
+            .unwrap()
+            .1
+            .split_once("\nSQL fields: meta\n")
+            .unwrap()
+            .0;
+        assert!(!data_fields
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("value")));
         assert!(stdout.contains("analysis_time_ms()"));
-        assert!(stdout.contains("CAST(value AS TEXT)"));
+        assert!(stdout.contains("CAST(value() AS TEXT)"));
         assert!(stdout.contains("not runtime memory"));
         assert!(!stdout.contains("[info] Checking RDB file"));
         assert!(output.stderr.is_empty());

@@ -203,7 +203,7 @@ fn csv(sql: &str, records: &[RdbRecord<'_>]) -> Result<String, String> {
 }
 
 fn json_value(value: &Robj) -> Result<String, String> {
-    let mut query = Query::parse_at("SELECT value FROM data", 1000)?;
+    let mut query = Query::parse_at("SELECT value() FROM data", 1000)?;
     query.push(&record(b"k", value, 0))?;
     let result = query.finish()?;
     Ok(result.rows[0].values[0].text()?.to_owned())
@@ -706,11 +706,83 @@ fn record_measurement_operators_keep_grouping_and_arity_validation() {
 }
 
 #[test]
-fn wildcard_contains_base_fields_without_measurement_operators() {
+fn value_operator_wildcards_skip_json_encoding() {
+    let value = Robj::string_raw(vec![0; 512 * 1024]);
+    for sql in [
+        "SELECT * FROM data",
+        "SELECT d.* FROM data AS d",
+        "SELECT rdb.* FROM rdb",
+    ] {
+        let mut query = Query::parse_at_with_memory_limit(sql, 1000, 1024 * 1024).unwrap();
+        query.push(&record(b"k", &value, 0)).unwrap();
+        let result = query.finish().unwrap();
+        assert_eq!(result.headers.len(), 14);
+        assert!(!result.headers.iter().any(|name| name == "value"));
+        assert!(result.rows[0]
+            .values
+            .iter()
+            .all(|cell| !matches!(cell, Cell::Json(_))));
+    }
+}
+
+#[test]
+fn value_operator_explicit_calls_and_aliases_share_json() {
+    use std::sync::Arc;
+    let value = Robj::string_raw(vec![b'x'; 256 * 1024]);
+    let mut query = Query::parse_at_with_memory_limit(
+        "SELECT value() AS a,value() AS b,value AS c FROM data",
+        1000,
+        1024 * 1024,
+    )
+    .unwrap();
+    query.push(&record(b"k", &value, 0)).unwrap();
+    let result = query.finish().unwrap();
+    let cells = &result.rows[0].values;
+    assert!(
+        matches!((&cells[0], &cells[1], &cells[2]), (Cell::Json(a), Cell::Json(b), Cell::Json(c)) if Arc::ptr_eq(a,b) && Arc::ptr_eq(a,c))
+    );
+}
+
+#[test]
+fn value_operator_grouping_and_table_binding_are_checked() {
+    let a = Robj::string("a");
+    let b = Robj::string("b");
+    let mut query = Query::parse_at(
+        "SELECT value() AS payload,COUNT(*) AS n FROM data GROUP BY value() HAVING length(value())>0 ORDER BY payload",
+        1000,
+    )
+    .unwrap();
+    for row in [
+        record(b"a", &a, 0),
+        record(b"b", &b, 1),
+        record(b"c", &a, 2),
+    ] {
+        query.push(&row).unwrap();
+    }
+    let result = query.finish().unwrap();
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(result.rows[0].values[0].text().unwrap(), "\"a\"");
+    assert_eq!(result.rows[0].values[1], Cell::Int(2));
+    assert_eq!(result.rows[1].values[0].text().unwrap(), "\"b\"");
+    assert_eq!(result.rows[1].values[1], Cell::Int(1));
+    for sql in [
+        "SELECT value(1) FROM data",
+        "SELECT value(*) FROM data",
+        "SELECT value() FROM meta",
+        "SELECT value(),COUNT(*) FROM data",
+        "SELECT value() FROM data GROUP BY type",
+    ] {
+        assert!(Query::parse(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn wildcard_contains_base_fields_without_record_operators() {
     let value = Robj::string("abc");
     let output = csv("SELECT * FROM data", &[record(b"k", &value, 0)]).unwrap();
     let headers: Vec<_> = output.lines().next().unwrap().split(',').collect();
-    assert!(headers.contains(&"value"));
+    assert_eq!(headers.len(), 14);
+    assert!(!headers.contains(&"value"));
     assert!(headers.contains(&"elements"));
     assert!(!headers.contains(&"value_length"));
     assert!(!headers.contains(&"value_bytes"));
@@ -1104,7 +1176,7 @@ fn review_eval_keeps_live_parents_and_rejects_real_memory_peaks() {
 
 #[test]
 fn review_eval_settles_owned_returns_errors_and_cached_json() {
-    use expr::{Function, Node};
+    use expr::{Function, Node, RecordOperator};
     use sqlparser::ast::UnaryOperator;
     use std::sync::Arc;
 
@@ -1131,14 +1203,15 @@ fn review_eval_settles_owned_returns_errors_and_cached_json() {
         .unwrap();
     assert_eq!(1024 - eval.budget.remaining(), output.payload_bytes());
     let owned_bytes = output.payload_bytes();
-    let first = eval.eval(&Node::Column(6)).unwrap();
+    let value_node = Node::Call(Function::Record(RecordOperator::Value), Vec::new());
+    let first = eval.eval(&value_node).unwrap();
     let cached_bytes = first.payload_bytes();
     assert_eq!(1024 - eval.budget.remaining(), owned_bytes + cached_bytes);
     for _ in 0..3 {
-        let other = eval.eval(&Node::Column(6)).unwrap();
+        let other = eval.eval(&value_node).unwrap();
         assert!(matches!((&first, &other), (Cell::Json(a), Cell::Json(b)) if Arc::ptr_eq(a, b)));
         let length = eval
-            .eval(&Node::Call(Function::Length, vec![Node::Column(6)]))
+            .eval(&Node::Call(Function::Length, vec![value_node.clone()]))
             .unwrap();
         assert_eq!(length, Cell::Int(7));
         assert_eq!(1024 - eval.budget.remaining(), owned_bytes + cached_bytes);
@@ -1150,7 +1223,7 @@ fn review_eval_settles_owned_returns_errors_and_cached_json() {
 
     let mut fresh = record_eval(&row, 1024);
     assert!(fresh
-        .eval(&Node::Unary(UnaryOperator::Not, Box::new(Node::Column(6)),))
+        .eval(&Node::Unary(UnaryOperator::Not, Box::new(value_node),))
         .is_err());
     assert_eq!(
         1024 - fresh.budget.remaining(),

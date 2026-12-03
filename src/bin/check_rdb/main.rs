@@ -77,7 +77,7 @@ Examples:
   {program} dump.rdb --sql "SELECT key, type, rdb_bytes FROM data LIMIT 20"
   {program} dump.rdb --sql "SELECT key, value_length() AS length, value_bytes() AS bytes FROM data LIMIT 20"
   {program} dump.rdb --sql "SELECT type, COUNT(*) AS records FROM data GROUP BY type"
-  {program} dump.rdb --sql "SELECT key, value FROM data WHERE type = 'hash'"
+  {program} dump.rdb --sql "SELECT key, value() AS value FROM data WHERE type = 'hash'"
   {program} dump.rdb --sql "SELECT key, type FROM data LIMIT 20"
   {program} dump.rdb --sql "SELECT type, key, value FROM meta"
   {program} dump.rdb --sql "SELECT value FROM meta WHERE type = 'aux' AND key = 'used-mem'"
@@ -94,6 +94,7 @@ SQL:
   FROM is required for every SELECT, including constants and aggregates.
   Use FROM data or FROM meta; FROM rdb remains a compatibility alias for data.
   Keys and JSON values remain binary-safe. SQL never modifies the RDB.
+  SELECT * FROM data excludes JSON values; request value() explicitly when needed.
   Joins, subqueries, window functions, and write statements are not supported.
   LIKE patterns containing _ reject excessive backtracking with a work-budget error.
 
@@ -105,7 +106,6 @@ SQL fields: data
   type              TEXT     Value type: string, list, set, hash, zset, stream,
                              or pathhash.
   encoding          TEXT     Original RDB object encoding, before load-time conversion.
-  value             TEXT     JSON-encoded value for every supported data type.
   elements          INTEGER  Collection member count or stream entry count;
                              1 for strings, including empty strings.
   expire_at_ms      INTEGER  Absolute Unix expiration time in milliseconds;
@@ -136,13 +136,15 @@ SQL fields: meta
   already_expired uses the fixed analysis time; databases counts IDs with keys.
   functions counts libraries; lua_scripts counts AUX names equal to lua.
 
-SQL measurement operators:
+SQL record operators:
+  value()           TEXT     JSON-encoded value for every supported data type.
   value_length()    INTEGER  Total decoded content bytes across all value elements.
   value_bytes()     INTEGER  Original RDB value bytes, including length/encoding markers.
-  Both operate on the current data record and accept no arguments; unavailable on meta.
+  All operate on the current data record and accept no arguments; unavailable on meta.
   Use them in SELECT, WHERE, GROUP BY, ORDER BY, or aggregate arguments.
-  Bare value_length and value_bytes remain compatibility aliases.
-  SELECT * returns only the selected table's fields, without measurement operators.
+  Bare value, value_length, and value_bytes remain compatibility aliases on data.
+  SELECT * returns only the selected table's fields, without record operators.
+  SELECT *, value() AS value FROM data explicitly includes JSON values.
 
 Field notes:
   rdb_bytes, key_bytes, and value_bytes() measure RDB encoding, not runtime memory.
@@ -153,8 +155,8 @@ Field notes:
   CAST(value AS INTEGER) rejects invalid text and signed 64-bit overflow.
   Module AUX payloads are excluded; producer versions and ctime are normal AUX rows.
   analysis_time_ms() returns the fixed Unix time used by ttl_ms and expired.
-  data.value is JSON text: strings, arrays, hash/path objects, and stream metadata.
-  CAST(value AS TEXT) preserves JSON; length(value) measures JSON text characters.
+  value() returns JSON text: strings, arrays, hash/path objects, and stream metadata.
+  CAST(value() AS TEXT) preserves JSON; length(value()) measures JSON text characters.
   Non-UTF-8 leaves use {{"$hex":"..."}}; binary map keys use {{"$entries":[[key,value],...]}}.
   Sets and map keys are sorted by decoded bytes; sorted sets by score then member.
   Sorted-set JSON entries have member and score; infinite scores are strings.

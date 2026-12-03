@@ -17,7 +17,7 @@ target/debug/versal-check-rdb --version
 target/debug/versal-check-rdb dump.rdb
 target/debug/versal-check-rdb dump.rdb --stats
 target/debug/versal-check-rdb dump.rdb \
-  --sql "SELECT key, type, value FROM data LIMIT 20"
+  --sql "SELECT key, type, value() AS value FROM data LIMIT 20"
 ```
 
 For an optimized binary:
@@ -50,7 +50,7 @@ versal-check-rdb --version
 | Option | Behavior |
 |---|---|
 | `<rdb-file>` | One input RDB file, required for checking or querying. |
-| `-h`, `--help` | Show usage, supported SQL fields, and measurement operators. |
+| `-h`, `--help` | Show usage, supported SQL fields, and record operators. |
 | `-v`, `--version` | Show the version; this option must be the first argument. |
 | `--stats` | Report per-database key counts by data type. |
 | `--sql <query>` | Run one read-only `SELECT` statement. |
@@ -171,8 +171,8 @@ File-summary properties follow the AUX rows. Use `ORDER BY` for another
 presentation order. There is no separate `version`, `mem`, or `aux` column.
 
 `SELECT * FROM meta` returns only metadata fields; `SELECT * FROM data`
-returns only the key-record fields below. Record measurement operators are
-available only on `data`. Table names and aliases work as qualifiers, for
+returns only the fourteen key-record fields below, without JSON values. Record
+operators are available only on `data`. Table names and aliases work as qualifiers, for
 example `SELECT m.key, m.value FROM meta AS m`.
 
 Metadata queries still validate the entire input before producing output,
@@ -195,7 +195,7 @@ Inspect hash values:
 
 ```bash
 target/debug/versal-check-rdb dump.rdb \
-  --sql "SELECT key, value FROM data WHERE type = 'hash' LIMIT 20" \
+  --sql "SELECT key, value() AS value FROM data WHERE type = 'hash' LIMIT 20" \
   --format csv
 ```
 
@@ -254,7 +254,6 @@ target/debug/versal-check-rdb dump.rdb \
 | `key_raw` | BYTES | Original key bytes, displayed as lowercase hexadecimal. |
 | `type` | TEXT | `string`, `list`, `set`, `hash`, `zset`, `stream`, or `pathhash`. |
 | `encoding` | TEXT | Original RDB object encoding, before load-time conversion. |
-| `value` | TEXT | The value encoded as JSON, for every supported type. |
 | `elements` | INTEGER | Collection member count, stream entry count, or path count; strings always count as one, including empty strings. |
 | `expire_at_ms` | INTEGER | Absolute Unix expiration time in milliseconds; `NULL` for persistent keys. |
 | `ttl_ms` | INTEGER | Expiration time minus the fixed analysis time; `NULL` for persistent keys. |
@@ -265,24 +264,28 @@ target/debug/versal-check-rdb dump.rdb \
 | `offset` | INTEGER | Record start offset in the logical RDB stream. |
 
 Use `data.key` or an alias-qualified field name when needed. `SELECT *` returns
-these base fields and does not include measurement operators.
+these base fields and does not include record operators. To include JSON values,
+write `SELECT *, value() AS value FROM data`.
 
 TTL uses one fixed analysis timestamp for the entire scan.
 `analysis_time_ms()` returns that timestamp. Negative `ttl_ms` indicates a past
 expiration; `ttl_ms = 0` is not marked expired by the strict comparison.
 
-### Measurement operators
+### Record operators
 
-Both operators use the current `data` record and take no arguments. They work in
+All operators use the current `data` record and take no arguments. They work in
 projections, filters, grouping, sorting, and aggregate arguments.
 
-| Operator | Meaning |
-|---|---|
-| `value_length()` | Total decoded content bytes across all elements. |
-| `value_bytes()` | Original RDB value-encoding bytes, including length and encoding markers. |
+| Operator | SQL type | Meaning |
+|---|---|---|
+| `value()` | TEXT | The complete value encoded as JSON, for every supported data type. |
+| `value_length()` | INTEGER | Total decoded content bytes across all elements. |
+| `value_bytes()` | INTEGER | Original RDB value-encoding bytes, including length and encoding markers. |
 
-Bare `value_length` and `value_bytes`, including qualified names, remain
-compatibility aliases.
+Bare `value`, `value_length`, and `value_bytes`, including qualified names,
+remain compatibility aliases on `data`. The `meta.value` field remains ordinary
+metadata text. JSON encoding happens only when `value()` or its compatibility
+alias is evaluated; `SELECT * FROM data` does not encode JSON values.
 
 | Type | Content included in `value_length()` |
 |---|---|
@@ -334,7 +337,7 @@ or unsupported syntax fail explicitly.
 
 ## JSON values and binary data
 
-`value` is SQL text containing a complete JSON value:
+`value()` returns SQL text containing a complete JSON value:
 
 | Type | JSON representation |
 |---|---|
@@ -367,15 +370,15 @@ preserve order and duplicate field names. Stream metadata includes `last_id`,
 `groups`; groups include consumers, pending IDs, delivery counts, and times.
 Missing optional metadata is JSON `null`.
 
-`CAST(value AS TEXT)` preserves the JSON representation. For original string
-`abc`, `value` is `"abc"`, `length(value)` is `5`, and `value_length()` is `3`.
+`CAST(value() AS TEXT)` preserves the JSON representation. For original string
+`abc`, `value()` is `"abc"`, `length(value())` is `5`, and `value_length()` is `3`.
 `length` counts characters for text and bytes for a BYTES argument.
-`hex(value)` encodes JSON text bytes, not the original string payload.
+`hex(value())` encodes JSON text bytes, not the original string payload.
 
 To identify binary keys:
 
 ```sql
-SELECT db, hex(key_raw) AS key_hex, type, value
+SELECT db, hex(key_raw) AS key_hex, type, value() AS value
 FROM data
 WHERE key IS NULL;
 ```

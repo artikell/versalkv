@@ -5,7 +5,6 @@ pub(super) const DATA_COLUMNS: &[&str] = &[
     "key_raw",
     "type",
     "encoding",
-    "value",
     "elements",
     "expire_at_ms",
     "ttl_ms",
