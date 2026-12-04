@@ -73,7 +73,12 @@ fn load_quicklist(buf: &[u8], pos: &mut usize, v2: bool) -> Option<VecDeque<Byte
     for _ in 0..nodes {
         let container = if v2 {
             let (c, ce) = load_len(buf, pos)?;
-            if ce {
+            if ce
+                || !matches!(
+                    c,
+                    QUICKLIST_NODE_CONTAINER_PLAIN | QUICKLIST_NODE_CONTAINER_PACKED
+                )
+            {
                 return None;
             }
             c
@@ -98,14 +103,8 @@ fn load_quicklist(buf: &[u8], pos: &mut usize, v2: bool) -> Option<VecDeque<Byte
 }
 
 fn load_quicklist_node(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-    let (len, encoded) = load_len(buf, pos)?;
-    if encoded || len == 0 {
-        return None;
-    }
-    let end = pos.checked_add(len as usize)?;
-    let data = buf.get(*pos..end)?.to_vec();
-    *pos = end;
-    Some(data)
+    // Nodes use ordinary RDB string encodings, including LZF and plain integers.
+    decoder::load_string(buf, pos).filter(|data| !data.is_empty())
 }
 
 #[cfg(test)]
@@ -118,6 +117,102 @@ mod tests {
         save_len(&mut out, s.len() as u64);
         out.extend_from_slice(s);
         out
+    }
+
+    fn literal_lzf(data: &[u8]) -> Vec<u8> {
+        let compressed: Vec<u8> = data
+            .chunks(32)
+            .flat_map(|chunk| std::iter::once((chunk.len() - 1) as u8).chain(chunk.iter().copied()))
+            .collect();
+        let mut out = vec![0xc3];
+        save_len(&mut out, compressed.len() as u64);
+        save_len(&mut out, data.len() as u64);
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    #[test]
+    fn quicklist_encoded_nodes_decode_both_packed_formats_and_plain_values() {
+        let ziplist = vec![17, 0, 0, 0, 13, 0, 0, 0, 2, 0, 0, 1, b'x', 3, 1, b'y', 255];
+        let listpack = decoder_compact::listpack_encode(&[b"x".to_vec(), b"y".to_vec()]);
+        for (kind, container, payload, expected) in [
+            (
+                RDB_TYPE_LIST_QUICKLIST,
+                QUICKLIST_NODE_CONTAINER_PACKED,
+                literal_lzf(&ziplist),
+                vec![b"x".to_vec(), b"y".to_vec()],
+            ),
+            (
+                RDB_TYPE_LIST_QUICKLIST_2,
+                QUICKLIST_NODE_CONTAINER_PACKED,
+                literal_lzf(&listpack),
+                vec![b"x".to_vec(), b"y".to_vec()],
+            ),
+            (
+                RDB_TYPE_LIST_QUICKLIST_2,
+                QUICKLIST_NODE_CONTAINER_PLAIN,
+                vec![0xc3, 5, 0x40, 0x40, 0, b'x', 0xe0, 54, 0],
+                vec![vec![b'x'; 64]],
+            ),
+            (
+                RDB_TYPE_LIST_QUICKLIST_2,
+                QUICKLIST_NODE_CONTAINER_PLAIN,
+                vec![0xc0, 42],
+                vec![b"42".to_vec()],
+            ),
+            (
+                RDB_TYPE_LIST_QUICKLIST_2,
+                QUICKLIST_NODE_CONTAINER_PLAIN,
+                vec![0xc1, 0x2e, 0xfb],
+                vec![b"-1234".to_vec()],
+            ),
+            (
+                RDB_TYPE_LIST_QUICKLIST_2,
+                QUICKLIST_NODE_CONTAINER_PLAIN,
+                vec![0xc2, 0x40, 0xe2, 1, 0],
+                vec![b"123456".to_vec()],
+            ),
+        ] {
+            let mut buf = vec![1];
+            if kind == RDB_TYPE_LIST_QUICKLIST_2 {
+                save_len(&mut buf, container);
+            }
+            buf.extend_from_slice(&payload);
+            let mut pos = 0;
+            let list =
+                ListCodec::load(&buf, &mut pos, kind).expect("encoded quicklist node must decode");
+            assert_eq!(
+                list,
+                expected
+                    .into_iter()
+                    .map(Bytes::from)
+                    .collect::<VecDeque<_>>()
+            );
+            assert_eq!(pos, buf.len());
+        }
+    }
+
+    #[test]
+    fn quicklist_encoded_nodes_reject_invalid_container_and_payloads() {
+        let packed = decoder_compact::listpack_encode(&[b"x".to_vec()]);
+        for (container, payload) in [
+            (3, enc_string(&packed)),
+            (QUICKLIST_NODE_CONTAINER_PACKED, literal_lzf(b"bad")),
+            (QUICKLIST_NODE_CONTAINER_PLAIN, vec![0xc3, 1, 1, 0x20]),
+            (QUICKLIST_NODE_CONTAINER_PLAIN, vec![0xc3, 0, 0]),
+            (QUICKLIST_NODE_CONTAINER_PLAIN, vec![0xc4]),
+        ] {
+            let mut buf = vec![1];
+            save_len(&mut buf, container);
+            buf.extend_from_slice(&payload);
+            assert!(ListCodec::load(&buf, &mut 0, RDB_TYPE_LIST_QUICKLIST_2).is_none());
+        }
+        let encoded = literal_lzf(&packed);
+        for end in 0..encoded.len() {
+            let mut buf = vec![1, QUICKLIST_NODE_CONTAINER_PACKED as u8];
+            buf.extend_from_slice(&encoded[..end]);
+            assert!(ListCodec::load(&buf, &mut 0, RDB_TYPE_LIST_QUICKLIST_2).is_none());
+        }
     }
 
     #[test]
@@ -165,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn load_quicklist_v2_rejects_encoded_node_length() {
+    fn load_quicklist_v2_accepts_integer_encoded_plain_node() {
         let mut buf = Vec::new();
         save_len(&mut buf, 1);
         save_len(&mut buf, QUICKLIST_NODE_CONTAINER_PLAIN);
@@ -175,7 +270,9 @@ mod tests {
         );
         buf.push(1);
         let mut pos = 0;
-        assert!(ListCodec::load(&buf, &mut pos, RDB_TYPE_LIST_QUICKLIST_2).is_none());
+        let list = ListCodec::load(&buf, &mut pos, RDB_TYPE_LIST_QUICKLIST_2).unwrap();
+        assert_eq!(list, VecDeque::from([Bytes::from_static(b"1")]));
+        assert_eq!(pos, buf.len());
     }
 
     #[test]

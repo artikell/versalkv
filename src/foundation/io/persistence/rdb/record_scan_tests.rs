@@ -33,6 +33,25 @@ fn pending_large_string_keeps_progress_and_known_end() {
 }
 
 #[test]
+fn quicklist_encoded_nodes_wait_for_complete_lzf_spans() {
+    for kind in [RDB_TYPE_LIST_QUICKLIST, RDB_TYPE_LIST_QUICKLIST_2] {
+        let mut body = vec![1];
+        if kind == RDB_TYPE_LIST_QUICKLIST_2 {
+            body.push(QUICKLIST_NODE_CONTAINER_PACKED as u8);
+        }
+        body.extend_from_slice(&[0xc3, 4, 3, 2, b'a', b'b', b'c']);
+        let bytes = record(kind, &body);
+        let mut scan = RecordScan::new(kind).unwrap();
+        for end in 0..bytes.len() {
+            assert_eq!(scan.scan(&bytes[..end]), ScanOutcome::NeedInput);
+        }
+        assert_eq!(scan.scan(&bytes), ScanOutcome::Complete);
+        assert_eq!(scan.offset, bytes.len());
+        assert_eq!(scan.remaining, 0);
+    }
+}
+
+#[test]
 fn invalid_lengths_and_counts_fall_back_without_allocating_members() {
     let mut huge_count = Vec::new();
     save_len(&mut huge_count, u64::MAX);

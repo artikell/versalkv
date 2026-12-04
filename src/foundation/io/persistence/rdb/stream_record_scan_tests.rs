@@ -190,6 +190,46 @@ fn quicklist_record(v2: bool, container: u8) -> Vec<u8> {
 }
 
 #[test]
+fn quicklist_encoded_nodes_do_not_load_before_complete_fragmented_records() {
+    use crate::foundation::io::persistence::codec::decoder_compact::listpack_encode;
+    use crate::foundation::io::persistence::codec::types::{
+        RDB_TYPE_LIST_QUICKLIST, RDB_TYPE_LIST_QUICKLIST_2,
+    };
+    for (v2, container, expected_len) in [(false, 2, 4), (true, 2, 4), (true, 1, 2)] {
+        let mut bytes = vec![if v2 {
+            RDB_TYPE_LIST_QUICKLIST_2
+        } else {
+            RDB_TYPE_LIST_QUICKLIST
+        }];
+        append_raw(&mut bytes, b"quicklist");
+        bytes.push(2);
+        for node in 0..2 {
+            if v2 {
+                bytes.push(container);
+            }
+            let value = if container == 1 {
+                format!("plain-node-{node}").into_bytes()
+            } else if v2 {
+                listpack_encode(&[b"x".to_vec(), b"y".to_vec()])
+            } else {
+                vec![17, 0, 0, 0, 13, 0, 0, 0, 2, 0, 0, 1, b'x', 3, 1, b'y', 255]
+            };
+            let compressed: Vec<u8> = value
+                .chunks(32)
+                .flat_map(|chunk| {
+                    std::iter::once((chunk.len() - 1) as u8).chain(chunk.iter().copied())
+                })
+                .collect();
+            bytes.push(0xc3);
+            save_len(&mut bytes, compressed.len() as u64);
+            save_len(&mut bytes, value.len() as u64);
+            bytes.extend_from_slice(&compressed);
+        }
+        assert_fragmented_record(&bytes, b"quicklist", expected_len);
+    }
+}
+
+#[test]
 fn quicklist_versions_wait_for_nodes_without_decoding_containers() {
     for (v2, container, len) in [(false, 2, 4), (true, 2, 4), (true, 1, 2)] {
         assert_fragmented_record(&quicklist_record(v2, container), b"quicklist", len);
@@ -272,8 +312,7 @@ fn layout_fallback_clears_progress_and_retains_loader_behavior() {
         assert_eq!(decoder.loaded(), 0);
         assert_eq!(destination.get(0).unwrap().dbsize(), 0);
     }
-    // The original codec treats an unknown container as packed. Do not guess
-    // that layout or invent an error; fall back and let the codec own it.
+    // Unknown containers are invalid; let the codec validate the fallback record.
     let mut records = quicklist_record(true, 3);
     records.extend_from_slice(&collection_record(RDB_TYPE_SET, b"next", 2));
     let mut decoder = RdbDecoder::new(true);
@@ -281,28 +320,13 @@ fn layout_fallback_clears_progress_and_retains_loader_behavior() {
     decoder.feed(&snapshot(&records));
     assert_eq!(
         decoder.drive(&mut destination, 0).unwrap(),
-        StreamStep::Finished
+        StreamStep::NeedMore
     );
     assert!(decoder.record_scan.is_none());
-    assert_eq!(decoder.object_loader_invocations, 2);
-    assert_eq!(
-        destination
-            .get(0)
-            .unwrap()
-            .get_allow_expired(b"quicklist")
-            .unwrap()
-            .list_len(),
-        4
-    );
-    assert_eq!(
-        destination
-            .get(0)
-            .unwrap()
-            .get_allow_expired(b"next")
-            .unwrap()
-            .set_len(),
-        2
-    );
+    assert_eq!(decoder.object_loader_invocations, 1);
+    assert_eq!(decoder.loaded(), 0);
+    assert_eq!(decoder.consumed_bytes(), 9);
+    assert_eq!(destination.get(0).unwrap().dbsize(), 0);
 }
 
 #[test]

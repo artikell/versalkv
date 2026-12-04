@@ -196,9 +196,10 @@ impl RecordScan {
             return self.scan_span(input, Some(end));
         }
         let mut pos = self.offset;
-        match read_raw_length(input, &mut pos) {
-            Field::Ready(0) | Field::Fallback => Field::Fallback,
-            Field::Ready(size) => self.scan_span(input, pos.checked_add(size)),
+        match read_length(input, &mut pos) {
+            Field::Ready(Length::Encoded(RDB_ENC_LZF)) => self.scan_string(input),
+            Field::Ready(Length::Raw(0) | Length::Encoded(_)) | Field::Fallback => Field::Fallback,
+            Field::Ready(Length::Raw(size)) => self.scan_span(input, pos.checked_add(size)),
             Field::NeedInput => Field::NeedInput,
         }
     }

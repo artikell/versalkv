@@ -54,6 +54,58 @@ fn check_aof_process_reports_valid_file_and_success_exit() {
 }
 
 #[test]
+fn check_rdb_quicklist_encoded_nodes_preserve_metadata_and_list_values() {
+    let directory = TempDir::new();
+    let input = directory.path().join("dump.rdb");
+    for (kind, node) in [
+        (
+            14,
+            vec![17, 0, 0, 0, 13, 0, 0, 0, 2, 0, 0, 1, b'x', 3, 1, b'y', 255],
+        ),
+        (18, vec![13, 0, 0, 0, 2, 0, 129, b'x', 2, 129, b'y', 2, 255]),
+    ] {
+        let mut data = b"REDIS0011\xfa\x03lua\x08return 1".to_vec();
+        data.extend_from_slice(&[kind, 1, b'k', 1]);
+        if kind == 18 {
+            data.push(2);
+        }
+        data.extend_from_slice(&[
+            0xc3,
+            (node.len() + 1) as u8,
+            node.len() as u8,
+            (node.len() - 1) as u8,
+        ]);
+        data.extend_from_slice(&node);
+        data.push(255);
+        data.extend_from_slice(&[0; 8]);
+        fs::write(&input, data).unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT type,key,value FROM meta WHERE key='lua' OR key='lua_scripts'",
+                "type,key,value\r\naux,lua,return 1\r\nrdb,lua_scripts,1\r\n",
+            ),
+            (
+                "SELECT elements,value() AS value,value_length() AS length FROM data",
+                "elements,value,length\r\n2,\"[\"\"x\"\",\"\"y\"\"]\",2\r\n",
+            ),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_versal-check-rdb"))
+                .arg(&input)
+                .args(["--sql", sql, "--format", "csv"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "type {kind}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stderr.is_empty());
+            assert_eq!(output.stdout, expected.as_bytes());
+        }
+    }
+}
+
+#[test]
 fn check_rdb_sql_value_operator_is_required_for_json_in_wildcard_queries() {
     let directory = TempDir::new();
     let input = directory.path().join("dump.rdb");
