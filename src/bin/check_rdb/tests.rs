@@ -1,4 +1,4 @@
-use crate::check::{scan_rdb, scan_rdb_at, RdbCheckPhase};
+use crate::check::{scan_rdb, scan_rdb_at, visit_rdb_at, RdbCheckPhase};
 use crate::cli::{parse_args, RdbCheckOptions, RdbCliAction, RdbCliError, RdbOutputFormat};
 use crate::state::STATS_TYPE_NAMES;
 use std::path::PathBuf;
@@ -25,6 +25,101 @@ fn scans_minimal_rdb_with_disabled_checksum() {
         .notices
         .iter()
         .any(|notice| notice.message.contains("checksum disabled")));
+}
+
+#[test]
+fn sql_scan_does_not_retain_aux_notice_payloads() {
+    let mut data = b"REDIS0004\xfa\x01x\x50\0".to_vec();
+    data.extend_from_slice(&[0xff; 4096]);
+    data.push(255);
+    let mut aux_count = 0;
+    let report = crate::check::visit_rdb_events_at(&data, 1000, &mut |event| {
+        if let crate::record::ScanEvent::Aux { key, value } = event {
+            assert_eq!(key, b"x");
+            assert_eq!(value, &[0xff; 4096]);
+            aux_count += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(aux_count, 1);
+    assert!(!report
+        .notices
+        .iter()
+        .any(|notice| notice.message.starts_with("AUX FIELD")));
+
+    let report = scan_rdb_at(&data, 1000).unwrap();
+    assert!(report
+        .notices
+        .iter()
+        .any(|notice| notice.message.starts_with("AUX FIELD x") && notice.message.len() > 4096));
+}
+
+#[test]
+fn final_review_legacy_second_expiry_is_little_endian_and_drives_sql_fields() {
+    use crate::query::{Query, QueryFormat};
+    for seconds in [-123i32, 0, 1, 2_000_000_000, i32::MAX] {
+        let mut data = b"REDIS0002\xfd".to_vec();
+        data.extend_from_slice(&seconds.to_le_bytes());
+        data.extend_from_slice(b"\x00\x01k\x01v\xff");
+        let expected_ms = i64::from(seconds) * 1000;
+        let is_expired = expected_ms < 1000;
+        let mut query =
+            Query::parse_at("SELECT expire_at_ms,ttl_ms,expired FROM data", 1000).unwrap();
+        let report =
+            crate::check::visit_rdb_events_at(&data, 1000, &mut |event| query.push_event(event))
+                .unwrap();
+        assert_eq!(report.state.already_expired, u64::from(is_expired));
+        query
+            .complete_scan(&report.state, data.len() as u64)
+            .unwrap();
+        let mut output = Vec::new();
+        query
+            .finish()
+            .unwrap()
+            .write(QueryFormat::Csv, &mut output)
+            .unwrap();
+        assert_eq!(
+            output,
+            format!(
+                "expire_at_ms,ttl_ms,expired\r\n{},{},{}\r\n",
+                expected_ms,
+                expected_ms - 1000,
+                u8::from(is_expired)
+            )
+            .as_bytes()
+        );
+    }
+}
+
+#[test]
+fn final_review_failed_compressed_sql_scan_does_not_retain_aux_notices() {
+    use versal::foundation::io::persistence::rdb::compression::encode_rdb_stream;
+    let mut logical = b"REDIS0004\xfa".to_vec();
+    versal::foundation::io::persistence::save_string(&mut logical, b"x");
+    versal::foundation::io::persistence::save_string(&mut logical, &[0xff; 4096]);
+    logical.push(255);
+    let encoded = encode_rdb_stream(&logical, true).unwrap();
+    let mut corrupt = encoded.clone();
+    *corrupt.last_mut().unwrap() ^= 0x80;
+    for input in [&encoded[..encoded.len() - 1], corrupt.as_slice()] {
+        let ordinary = scan_rdb_at(input, 1000).unwrap_err();
+        assert!(ordinary
+            .notices
+            .iter()
+            .any(|notice| notice.message.starts_with("AUX FIELD")));
+        let failure = crate::check::visit_rdb_events_at(input, 1000, &mut |_| {
+            panic!("Corrupt compression replay must not execute SQL visitors")
+        })
+        .unwrap_err();
+        assert_eq!(failure.phase, ordinary.phase);
+        assert_eq!(failure.offset, ordinary.offset);
+        assert_eq!(failure.message, ordinary.message);
+        assert!(!failure
+            .notices
+            .iter()
+            .any(|notice| notice.message.starts_with("AUX FIELD")));
+    }
 }
 
 #[test]
@@ -94,6 +189,91 @@ fn expiry_evaluation_uses_the_explicit_scan_time() {
 }
 
 #[test]
+fn visits_original_record_boundaries_and_keeps_expired_binary_keys() {
+    let mut data = b"REDIS0005\xfe\x02\xfc".to_vec();
+    data.extend_from_slice(&1000i64.to_le_bytes());
+    data.extend_from_slice(b"\xf9\x07\x00\x02\xffk\x01v\x00\x01n\x01w\xff");
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let mut records = Vec::new();
+    let report = visit_rdb_at(&data, 1001, &mut |record| {
+        records.push((
+            record.record_id,
+            record.db,
+            record.key.to_vec(),
+            record.value.as_bytes().to_vec(),
+            record.expire_at_ms,
+            record.offset,
+            record.rdb_bytes,
+            record.key_bytes,
+            record.value_bytes,
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.state.keys, 2);
+    assert_eq!(
+        records[0],
+        (
+            0,
+            2,
+            vec![255, b'k'],
+            b"v".to_vec(),
+            Some(1000),
+            11,
+            17,
+            3,
+            2
+        )
+    );
+    assert_eq!(
+        records[1],
+        (1, 2, b"n".to_vec(), b"w".to_vec(), None, 28, 5, 2, 2)
+    );
+}
+
+#[test]
+fn visits_compressed_records_without_changing_their_logical_sizes() {
+    let data = b"VALKEY081\x00\x01k\x01v\xff\x00\x00\x00\x00\x00\x00\x00\x00";
+    let frame = narrow_spec_raw_frame(data);
+    let mut records = Vec::new();
+    let report = visit_rdb_at(&frame, 1, &mut |record| {
+        records.push((record.key.to_vec(), record.offset, record.rdb_bytes));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.state.keys, 1);
+    assert_eq!(records, vec![(b"k".to_vec(), 9, 5)]);
+}
+
+#[test]
+fn visits_key_metadata_interleaved_with_aux_without_counting_aux_as_key_bytes() {
+    let mut data = b"REDIS0004\xfc".to_vec();
+    data.extend_from_slice(&1000i64.to_le_bytes());
+    data.extend_from_slice(b"\xfa\x01a\x01b\x00\x01k\x01v\xff");
+    let mut records = Vec::new();
+    visit_rdb_at(&data, 1001, &mut |record| {
+        records.push((record.expire_at_ms, record.offset, record.rdb_bytes));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(records, vec![(Some(1000), 9, 14)]);
+}
+
+#[test]
+fn query_output_requires_a_value_instead_of_consuming_another_option() {
+    assert_eq!(
+        parse_args(&[
+            "dump.rdb".into(),
+            "--sql".into(),
+            "SELECT COUNT(*) FROM rdb".into(),
+            "--output".into(),
+            "--stats".into(),
+        ]),
+        Err(RdbCliError::Usage)
+    );
+}
+
+#[test]
 fn parses_typed_rdb_output_formats() {
     let expected = |format| {
         Ok(RdbCliAction::Check(RdbCheckOptions {
@@ -101,6 +281,7 @@ fn parses_typed_rdb_output_formats() {
             show_stats: true,
             format,
             output_file: None,
+            sql: None,
         }))
     };
     for (name, format) in [

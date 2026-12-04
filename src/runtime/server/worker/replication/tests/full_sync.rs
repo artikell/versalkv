@@ -1494,13 +1494,15 @@ fn assert_tracking_import_stream_database(
     const JOB: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    static NEXT_DIRECTORY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "versal-import-stream-{}-{}",
+        "versal-import-stream-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_DIRECTORY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
     std::fs::create_dir(&dir).unwrap();
     let mut backend =

@@ -33,6 +33,7 @@ pub struct RdbState {
     pub lua_scripts: u64,
     pub databases: u64,
     pub rdbver: u64,
+    pub signature: &'static str,
     pub final_offset: u64,
     pub physical_offset: Option<u64>,
     pub type_counts: Vec<[u64; 7]>,
@@ -48,6 +49,7 @@ impl RdbState {
             lua_scripts: 0,
             databases: 0,
             rdbver: 0,
+            signature: "",
             final_offset: 0,
             physical_offset: None,
             type_counts: vec![[0; 7]],
@@ -118,7 +120,7 @@ fn write_database_stats(
             RdbOutputFormat::Csv => {
                 writeln!(writer, "db.{}.type.{}.keys.total,{}", database, name, total)?;
             }
-            RdbOutputFormat::Table => {
+            RdbOutputFormat::Table | RdbOutputFormat::Tsv => {
                 writeln!(
                     writer,
                     "db.{}.type.{}.keys.total\t{}",

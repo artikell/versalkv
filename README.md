@@ -66,7 +66,7 @@ Or use the built binary directly:
 | `versal-cli` | Interactive command-line client. |
 | `versal-benchmark` | Workload benchmarking tool. |
 | `versal-check-aof` | AOF file integrity checker and repair tool. |
-| `versal-check-rdb` | RDB file integrity checker. |
+| `versal-check-rdb` | RDB file integrity checker with read-only SQL filtering and aggregation. |
 | `versal-sentinel` | Sentinel process for failover orchestration. |
 
 ## Testing

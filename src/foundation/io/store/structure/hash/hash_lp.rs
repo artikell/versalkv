@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use crate::foundation::memory::value::{Encoding, EncodingChange, HashOps};
+use std::borrow::Cow;
+
+/// Iterate a validated listpack without copying its string payloads.
+/// Integer entries are decoded into their small decimal byte representations.
+pub fn listpack_values(lp: &[u8]) -> impl Iterator<Item = Option<Cow<'_, [u8]>>> {
+    let mut position = LP_HDR_SIZE;
+    let end = lp.len().saturating_sub(1);
+    std::iter::from_fn(move || {
+        if position >= end {
+            return None;
+        }
+        let value = lp_next_entry_offset(lp, position)
+            .filter(|next| *next <= end)
+            .and_then(|next| {
+                let value = lp_entry_view(lp, position)?;
+                position = next;
+                Some(value)
+            });
+        if value.is_none() {
+            position = end;
+        }
+        Some(value)
+    })
+}
 
 #[derive(Debug, PartialEq)]
 pub struct HashLp {
@@ -252,17 +276,21 @@ fn lp_entry_total_size(lp: &[u8], p: usize) -> Option<usize> {
 }
 
 fn lp_entry_data(lp: &[u8], p: usize) -> Option<Vec<u8>> {
+    lp_entry_view(lp, p).map(Cow::into_owned)
+}
+
+fn lp_entry_view(lp: &[u8], p: usize) -> Option<Cow<'_, [u8]>> {
     let b0 = *lp.get(p)?;
     if b0 == LP_EOF {
         return None;
     }
 
     if b0 & 0x80 == 0 {
-        return Some((b0 as u64).to_string().into_bytes());
+        return Some(Cow::Owned((b0 as u64).to_string().into_bytes()));
     }
     if b0 & 0xC0 == 0x80 {
         let slen = (b0 & 0x3F) as usize;
-        return Some(lp.get(p + 1..p + 1 + slen)?.to_vec());
+        return Some(Cow::Borrowed(lp.get(p + 1..p + 1 + slen)?));
     }
     if b0 & 0xE0 == 0xC0 {
         let b1 = *lp.get(p + 1)?;
@@ -272,17 +300,19 @@ fn lp_entry_data(lp: &[u8], p: usize) -> Option<Vec<u8>> {
         } else {
             raw
         };
-        return Some(val.to_string().into_bytes());
+        return Some(Cow::Owned(val.to_string().into_bytes()));
     }
     if b0 & 0xF0 == 0xE0 {
         let b1 = *lp.get(p + 1)?;
         let slen = (((b0 & 0x0F) as usize) << 8) | b1 as usize;
-        return Some(lp.get(p + 2..p + 2 + slen)?.to_vec());
+        return Some(Cow::Borrowed(lp.get(p + 2..p + 2 + slen)?));
     }
     match b0 {
         0xF1 => {
             let bytes: [u8; 2] = lp.get(p + 1..p + 3)?.try_into().ok()?;
-            Some(i16::from_le_bytes(bytes).to_string().into_bytes())
+            Some(Cow::Owned(
+                i16::from_le_bytes(bytes).to_string().into_bytes(),
+            ))
         }
         0xF2 => {
             let bytes = lp.get(p + 1..p + 4)?;
@@ -294,20 +324,24 @@ fn lp_entry_data(lp: &[u8], p: usize) -> Option<Vec<u8>> {
             } else {
                 val
             };
-            Some(val.to_string().into_bytes())
+            Some(Cow::Owned(val.to_string().into_bytes()))
         }
         0xF3 => {
             let bytes: [u8; 4] = lp.get(p + 1..p + 5)?.try_into().ok()?;
-            Some(i32::from_le_bytes(bytes).to_string().into_bytes())
+            Some(Cow::Owned(
+                i32::from_le_bytes(bytes).to_string().into_bytes(),
+            ))
         }
         0xF4 => {
             let bytes: [u8; 8] = lp.get(p + 1..p + 9)?.try_into().ok()?;
-            Some(i64::from_le_bytes(bytes).to_string().into_bytes())
+            Some(Cow::Owned(
+                i64::from_le_bytes(bytes).to_string().into_bytes(),
+            ))
         }
         0xF0 => {
             let len_bytes: [u8; 4] = lp.get(p + 1..p + 5)?.try_into().ok()?;
             let slen = u32::from_le_bytes(len_bytes) as usize;
-            Some(lp.get(p + 5..p + 5 + slen)?.to_vec())
+            Some(Cow::Borrowed(lp.get(p + 5..p + 5 + slen)?))
         }
         _ => None,
     }
@@ -394,6 +428,47 @@ fn lp_remove_pair(lp: &mut Vec<u8>, pair_idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listpack_views_decode_integer_widths_and_borrow_large_strings() {
+        let mut raw = vec![0u8; LP_HDR_SIZE];
+        raw.extend_from_slice(&[0x7f, 1, 0xd0, 0, 2, 0xf1, 0x2e, 0xfb, 3]);
+        raw.extend_from_slice(&[0xf2, 0, 0, 0x80, 4]);
+        raw.push(0xf3);
+        raw.extend_from_slice(&i32::MIN.to_le_bytes());
+        raw.push(5);
+        raw.push(0xf4);
+        raw.extend_from_slice(&i64::MIN.to_le_bytes());
+        raw.push(9);
+        raw.push(LP_EOF);
+        let total = raw.len() as u32;
+        lp_set_header(&mut raw, total, 6);
+        assert!(HashLp::from_raw_bytes(raw.clone()).is_some());
+        let values: Vec<_> = listpack_values(&raw)
+            .map(|value| value.unwrap().into_owned())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                b"127".to_vec(),
+                b"-4096".to_vec(),
+                b"-1234".to_vec(),
+                b"-8388608".to_vec(),
+                i32::MIN.to_string().into_bytes(),
+                i64::MIN.to_string().into_bytes(),
+            ]
+        );
+
+        let mut hash = HashLp::new();
+        let payload = vec![b'x'; 5000];
+        hash.set_with_threshold(b"a", &payload, 512, 5000).unwrap();
+        let mut values = listpack_values(hash.raw_bytes());
+        assert!(matches!(values.next().unwrap(), Some(Cow::Borrowed(b"a"))));
+        let value = values.next().unwrap().unwrap();
+        assert!(matches!(&value, Cow::Borrowed(_)));
+        assert_eq!(value.as_ref(), payload);
+        assert!(values.next().is_none());
+    }
 
     #[test]
     fn hfe_raw_listpack_accepts_unknown_count_and_checks_entry_bounds() {
